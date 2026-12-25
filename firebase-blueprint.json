@@ -1,0 +1,242 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user profile and workspace root document for syncing media metadata and AI memory.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the workspace owner."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Display name shown inside the workspace."
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Optional avatar URL from Google Sign-In."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["ownerId", "displayName", "createdAt", "updatedAt"]
+    },
+    "MediaSong": {
+      "title": "MediaSong",
+      "description": "Metadata record for an audio, video, image, or document file synced to Cloud Firestore.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Stable unique identifier matching the local server record."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Arabic or English display title."
+        },
+        "originalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 260,
+          "description": "Original uploaded filename."
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000,
+          "description": "Playback or download URL path."
+        },
+        "size": {
+          "type": "number",
+          "description": "File size in bytes (0 to 262144000)."
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "MIME type of the media file."
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["audio", "video", "image", "document"],
+          "description": "Media classification."
+        },
+        "uploadedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "ISO timestamp string from upload time."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["upload", "url"],
+          "description": "Origin of the media record."
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional remote source URL."
+        },
+        "favorite": {
+          "type": "boolean",
+          "description": "Whether the item is marked favorite."
+        },
+        "duration": {
+          "type": "number",
+          "description": "Optional duration in seconds."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000,
+          "description": "Optional user notes."
+        },
+        "order": {
+          "type": "number",
+          "description": "Optional playlist order index."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp on last update."
+        }
+      },
+      "required": [
+        "id",
+        "ownerId",
+        "title",
+        "originalName",
+        "url",
+        "size",
+        "mimeType",
+        "mediaType",
+        "uploadedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AiMemoryEntry": {
+      "title": "AiMemoryEntry",
+      "description": "Key-value memory note synced to Cloud Firestore for AI integrations.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Memory entry key."
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000,
+          "description": "Memory entry content."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Optional up to 10 short tags."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp on last update."
+        }
+      },
+      "required": ["ownerId", "key", "value", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMeta": {
+      "title": "WorkspaceMeta",
+      "description": "Non-secret sync metadata document for the user's cloud workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "songCount": {
+          "type": "number",
+          "description": "Last synced media record count."
+        },
+        "memoryCount": {
+          "type": "number",
+          "description": "Last synced AI memory count."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp on creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp on last update."
+        }
+      },
+      "required": ["ownerId", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "UserProfile" },
+      "description": "Root workspace profile owned strictly by the signed-in user."
+    },
+    "/users/{userId}/songs/{songId}": {
+      "schema": { "$ref": "MediaSong" },
+      "description": "Synced audio, video, image, and document metadata records owned by userId."
+    },
+    "/users/{userId}/aiMemory/{memoryId}": {
+      "schema": { "$ref": "AiMemoryEntry" },
+      "description": "Synced AI memory key-value entries owned by userId."
+    },
+    "/users/{userId}/meta/{metaId}": {
+      "schema": { "$ref": "WorkspaceMeta" },
+      "description": "Non-secret sync metadataowned by userId."
+    }
+  }
+}

@@ -19,7 +19,10 @@ import { MusicControlDeck } from './components/MusicControlDeck';
 import { SongsLibrary } from './components/SongsLibrary';
 import { UrlImporter } from './components/UrlImporter';
 import { UnifiedJsonCard } from './components/UnifiedJsonCard';
-import type { StorageStatusData } from './components/InfinityFreePanel';
+import { useFirebase } from './contexts/FirebaseContext';
+import { isQuotaExceededError } from './lib/firebase';
+import { loadCloudLibrary, syncAllLocalToFirestore, syncSongToFirestore } from './lib/firestoreSync';
+import type { AiMemoryEntry } from './types';
 
 const ApiEndpointsPanel = lazy(() =>
   import('./components/ApiEndpointsPanel').then((m) => ({ default: m.ApiEndpointsPanel }))
@@ -27,8 +30,8 @@ const ApiEndpointsPanel = lazy(() =>
 const AiCodeViewer = lazy(() =>
   import('./components/AiCodeViewer').then((m) => ({ default: m.AiCodeViewer }))
 );
-const InfinityFreePanel = lazy(() =>
-  import('./components/InfinityFreePanel').then((m) => ({ default: m.InfinityFreePanel }))
+const CloudStoragePanel = lazy(() =>
+  import('./components/CloudStoragePanel').then((m) => ({ default: m.CloudStoragePanel }))
 );
 const UploadZone = lazy(() =>
   import('./components/UploadZone').then((m) => ({ default: m.UploadZone }))
@@ -65,7 +68,7 @@ const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: typeof LayoutDashboard
   { id: 'library', label: 'المكتبة الكاملة', icon: ListMusic },
   { id: 'import', label: 'تحميل من رابط', icon: Link2 },
   { id: 'upload', label: 'رفع ملفات', icon: Upload },
-  { id: 'storage', label: 'InfinityFree', icon: Cloud },
+  { id: 'storage', label: 'السحابة (Firebase)', icon: Cloud },
   { id: 'esp32', label: 'ربط ESP32', icon: Cpu },
   { id: 'ai-code', label: 'عرض بالرمز', icon: Sparkles },
 ];
@@ -77,10 +80,12 @@ function readInitialSharedCode(): string {
 }
 
 export default function App() {
-  const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [storageStatus, setStorageStatus] = useState<StorageStatusData | null>(null);
+  const { user: firebaseUser, authReady: firebaseAuthReady, connected: firebaseConnected } = useFirebase();
+  const [cloudSongsCount, setCloudSongsCount] = useState<number | null>(null);
+  const [cloudMemoryCount, setCloudMemoryCount] = useState<number | null>(null);
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
   const [syncingCloud, setSyncingCloud] = useState(false);
-  const [testingCloud, setTestingCloud] = useState(false);
+  const [loadingCloud, setLoadingCloud] = useState(false);
 
   const [sharedCode, setSharedCode] = useState<string>(() => readInitialSharedCode());
   const [isStandaloneAiView, setIsStandaloneAiView] = useState<boolean>(
@@ -197,109 +202,117 @@ export default function App() {
     };
   }, [fetchSongs]);
 
-  const fetchStorageStatus = useCallback(
-    async (overrideToken?: string | null) => {
-      const token = overrideToken !== undefined ? overrideToken : adminToken;
-      if (!token) {
-        setStorageStatus(null);
-        return;
-      }
-      try {
-        const res = await fetch('/api/storage/status', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (res.status === 401) {
-          setAdminToken(null);
-          setStorageStatus(null);
-          return;
-        }
-        if (!res.ok) return;
-        const data = (await res.json()) as StorageStatusData;
-        setStorageStatus(data);
-      } catch {
-        // Optional status fetch
-      }
-    },
-    [adminToken]
-  );
+  const loadCloudCounts = useCallback(async (uid: string) => {
+    try {
+      const snap = await loadCloudLibrary(uid);
+      setCloudSongsCount(snap.songCount);
+      setCloudMemoryCount(snap.memoryCount);
+    } catch {
+      // Errors are surfaced via handleFirestoreError logs when triggered interactively
+    }
+  }, []);
 
   useEffect(() => {
-    void fetchStorageStatus();
-  }, [fetchStorageStatus]);
-
-  const handleTestCloudConnection = useCallback(async () => {
-    if (testingCloud || !adminToken) return;
-    setTestingCloud(true);
-    try {
-      const res = await fetch('/api/storage/test', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
-      });
-      if (res.status === 401) {
-        setAdminToken(null);
-        setStorageStatus(null);
-        notify('انتهت جلسة الأدمن. يرجى تسجيل الدخول مجدداً', 'error');
-        return;
-      }
-      const data = (await res.json()) as {
-        ok?: boolean;
-        message?: string;
-        status?: StorageStatusData;
-      };
-      if (data.status) setStorageStatus(data.status);
-      notify(data.message || (data.ok ? 'تم الاتصال بنجاح' : 'تعذر الاتصال'), data.ok ? 'success' : 'error');
-    } catch {
-      notify('تعذر اختبار الاتصال بـ InfinityFree حالياً', 'error');
-    } finally {
-      setTestingCloud(false);
+    if (!firebaseAuthReady) return;
+    if (!firebaseUser) {
+      setCloudSongsCount(null);
+      setCloudMemoryCount(null);
+      return;
     }
-  }, [testingCloud, adminToken, notify]);
+    void loadCloudCounts(firebaseUser.uid);
+  }, [firebaseAuthReady, firebaseUser, loadCloudCounts]);
 
   const handleManualCloudSync = useCallback(async () => {
     if (syncingCloud) return;
-    if (!adminToken) {
+    if (!firebaseUser) {
       setActiveTab('storage');
-      notify('سجّل الدخول بكلمة مرور الأدمن أولاً لفتح صفحة InfinityFree', 'error');
-      return;
-    }
-    if (!storageStatus?.configured) {
-      setActiveTab('storage');
-      notify('اضبط بيانات InfinityFree في متغيرات البيئة أولاً', 'error');
+      notify('سجّل الدخول بحساب Google أولاً لتفعيل المزامنة السحابية', 'error');
       return;
     }
     setSyncingCloud(true);
     try {
-      const res = await fetch('/api/storage/sync', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
-      });
-      if (res.status === 401) {
-        setAdminToken(null);
-        setStorageStatus(null);
-        notify('انتهت جلسة الأدمن. يرجى تسجيل الدخول مجدداً', 'error');
-        return;
+      let memoryEntries: AiMemoryEntry[] = [];
+      if (apiKey) {
+        const memRes = await fetch('/api/ai/memory', {
+          headers: { 'X-API-Key': apiKey },
+        }).catch(() => null);
+        if (memRes && memRes.ok) {
+          const memData = (await memRes.json()) as { memory?: AiMemoryEntry[] };
+          if (Array.isArray(memData.memory)) memoryEntries = memData.memory;
+        }
       }
-      const data = (await res.json()) as {
-        ok?: boolean;
-        pushedSongs?: number;
-        pushedFiles?: number;
-        error?: string;
-        status?: StorageStatusData;
-      };
-      if (data.status) setStorageStatus(data.status);
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || 'تعذرت المزامنة مع InfinityFree');
-      }
-      await fetchSongs();
+      const result = await syncAllLocalToFirestore(firebaseUser, songs, memoryEntries);
+      setCloudSongsCount(result.syncedSongs);
+      setCloudMemoryCount(result.syncedMemory);
+      setLastCloudSyncAt(new Date().toISOString());
       notify(
-        `تمت مزامنة ${data.pushedSongs ?? 0} سجل و${data.pushedFiles ?? 0} ملف مع InfinityFree بنجاح`
+        `تمت مزامنة ${result.syncedSongs} ملف و${result.syncedMemory} عنصر ذاكرة مع Firebase Firestore`
       );
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'تعذرت المزامنة مع InfinityFree', 'error');
+      if (isQuotaExceededError(err)) {
+        notify('تم تجاوز الحصة اليومية المجانية لـ Firestore. تتجدد تلقائياً غداً.', 'error');
+      } else {
+        notify('تعذرت المزامنة مع Firebase Firestore حالياً', 'error');
+      }
     } finally {
       setSyncingCloud(false);
     }
-  }, [syncingCloud, adminToken, storageStatus, fetchSongs, notify]);
+  }, [syncingCloud, firebaseUser, apiKey, songs, notify]);
+
+  const handlePullFromCloud = useCallback(async () => {
+    if (loadingCloud) return;
+    if (!firebaseUser) {
+      setActiveTab('storage');
+      notify('سجّل الدخول بحساب Google أولاً', 'error');
+      return;
+    }
+    setLoadingCloud(true);
+    try {
+      const snap = await loadCloudLibrary(firebaseUser.uid);
+      setCloudSongsCount(snap.songCount);
+      setCloudMemoryCount(snap.memoryCount);
+      if (snap.songs.length > 0) {
+        setSongs((prev) => {
+          const byId = new Map<string, SongFull>();
+          for (const item of prev) byId.set(item.id, item);
+          for (const item of snap.songs) {
+            if (!byId.has(item.id)) byId.set(item.id, item);
+          }
+          const merged = Array.from(byId.values());
+          setTotalSize(merged.reduce((acc, s) => acc + (s.size || 0), 0));
+          return merged;
+        });
+      }
+      if (snap.memory.length > 0 && apiKey) {
+        await Promise.all(
+          snap.memory.map((entry) =>
+            fetch('/api/ai/memory', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-API-Key': apiKey,
+              },
+              body: JSON.stringify({
+                key: entry.key,
+                value: entry.value,
+                tags: entry.tags || [],
+              }),
+            }).catch(() => null)
+          )
+        );
+      }
+      setLastCloudSyncAt(new Date().toISOString());
+      notify(`تمت استعادة ${snap.songCount} سجل و${snap.memoryCount} عنصر ذاكرة من السحابة`);
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        notify('تم تجاوز الحصة اليومية المجانية لـ Firestore. تتجدد تلقائياً غداً.', 'error');
+      } else {
+        notify('تعذرت استعادة البيانات من Firebase Firestore حالياً', 'error');
+      }
+    } finally {
+      setLoadingCloud(false);
+    }
+  }, [loadingCloud, firebaseUser, apiKey, notify]);
 
   // Keep <video> volume, muted, and playbackRate synced
   useEffect(() => {
@@ -682,9 +695,15 @@ export default function App() {
       setSongs((prev) => [...added, ...prev]);
       setQueue((prev) => [...added, ...prev]);
       setTotalSize((prev) => prev + added.reduce((sum, item) => sum + item.size, 0));
-      void fetchStorageStatus();
+      if (firebaseUser) {
+        void Promise.all(
+          added.map((song) => syncSongToFirestore(firebaseUser, song).catch(() => {}))
+        ).then(() => {
+          void loadCloudCounts(firebaseUser.uid);
+        });
+      }
     },
-    [fetchStorageStatus]
+    [firebaseUser, loadCloudCounts]
   );
 
   const handleToggleFavorite = useCallback(
@@ -1152,16 +1171,12 @@ export default function App() {
                 <div className="flex items-center gap-2 text-[#E2E8F0]">
                   <Cloud
                     className={`h-3.5 w-3.5 shrink-0 ${
-                      storageStatus?.connected ? 'text-[#2DD4BF]' : 'text-[#94A3B8]'
+                      firebaseUser && firebaseConnected !== false ? 'text-[#2DD4BF]' : 'text-[#94A3B8]'
                     }`}
                     aria-hidden="true"
                   />
                   <span className="truncate font-medium">
-                    {storageStatus?.connected
-                      ? 'InfinityFree متصل'
-                      : storageStatus?.configured
-                        ? 'InfinityFree جاهز'
-                        : 'إعداد InfinityFree'}
+                    {firebaseUser ? 'Firebase متصل' : 'ربط Firebase'}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
@@ -1175,7 +1190,7 @@ export default function App() {
                       className={`h-3 w-3 ${syncingCloud ? 'animate-spin' : ''}`}
                       aria-hidden="true"
                     />
-                    <span>{syncingCloud ? 'مزامنة...' : storageStatus?.configured ? 'مزامنة' : 'إعداد السحابة'}</span>
+                    <span>{syncingCloud ? 'مزامنة...' : firebaseUser ? 'مزامنة' : 'تسجيل الدخول'}</span>
                   </button>
                 </div>
               </div>
@@ -1204,11 +1219,11 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setActiveTab('storage')}
-                  aria-label="إعدادات تخزين InfinityFree"
+                  aria-label="إعدادات قاعدة بيانات Firebase"
                   className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#273244] bg-[#0E131B] px-3 text-xs font-medium text-[#2DD4BF] transition-colors hover:border-[#2DD4BF]/60 whitespace-nowrap shrink-0 lg:hidden cursor-pointer"
                 >
                   <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span className="hidden sm:inline">InfinityFree</span>
+                  <span className="hidden sm:inline">السحابة</span>
                 </button>
                 <button
                   type="button"
@@ -1429,19 +1444,15 @@ export default function App() {
 
             {activeTab === 'storage' && (
               <Suspense fallback={viewFallback}>
-                <InfinityFreePanel
-                  adminToken={adminToken}
-                  onAdminTokenChange={(nextToken) => {
-                    setAdminToken(nextToken);
-                    if (!nextToken) setStorageStatus(null);
-                    else void fetchStorageStatus(nextToken);
-                  }}
-                  status={storageStatus}
+                <CloudStoragePanel
+                  localSongsCount={songs.length}
+                  cloudSongsCount={cloudSongsCount}
+                  cloudMemoryCount={cloudMemoryCount}
+                  lastSyncAt={lastCloudSyncAt}
                   syncing={syncingCloud}
-                  testing={testingCloud}
-                  onTest={handleTestCloudConnection}
-                  onSync={handleManualCloudSync}
-                  onRefreshStatus={() => fetchStorageStatus()}
+                  loadingCloud={loadingCloud}
+                  onSyncNow={handleManualCloudSync}
+                  onPullFromCloud={handlePullFromCloud}
                   onNotify={notify}
                 />
               </Suspense>

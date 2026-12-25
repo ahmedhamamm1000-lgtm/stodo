@@ -11,16 +11,6 @@ import net from 'node:net';
 import 'dotenv/config';
 import { fileURLToPath } from 'node:url';
 import { buildFullApiManifest } from './src/utils/apiManifest.ts';
-import { infinityFree } from './server/infinityFree.ts';
-import {
-  changeClaimedAdminPassword,
-  claimFirstRunAdminPassword,
-  getAdminAuthStatus,
-  hydrateAdminHashFromCloud,
-  loginAdminWithPassword,
-  revokeAdminToken,
-  verifyAdminToken,
-} from './server/adminAuth.ts';
 
 type MediaCategory = 'audio' | 'video' | 'image' | 'document';
 
@@ -904,22 +894,10 @@ const publicCors = cors({
   exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length', 'Content-Type'],
 });
 
-app.use((req: Request, res: Response, next: NextFunction) => {
-  if (
-    req.path.startsWith('/api/admin') ||
-    req.path.startsWith('/api/storage') ||
-    req.path.startsWith('/api/infinityfree')
-  ) {
-    res.setHeader('Cache-Control', 'no-store');
-    next();
-    return;
-  }
-  publicCors(req, res, next);
-});
+app.use(publicCors);
 app.use(express.json({ limit: '1mb' }));
 
 // Static audio file serving with explicit HTTP Range Requests / Streaming (206 Partial Content)
-// Automatically pulls missing files from InfinityFree permanent storage into local cache.
 async function streamAudioFile(req: Request, res: Response): Promise<void> {
   try {
     const requested = req.params.filename;
@@ -940,10 +918,6 @@ async function streamAudioFile(req: Request, res: Response): Promise<void> {
     if (!filePath) {
       res.status(404).json({ error: 'الملف الصوتي غير موجود' });
       return;
-    }
-
-    if (!fs.existsSync(filePath) && infinityFree.isCloudConfigured()) {
-      await infinityFree.downloadMediaFileToLocal(decodedName, filePath);
     }
 
     if (!fs.existsSync(filePath)) {
@@ -1081,7 +1055,6 @@ app.post('/api/esp32/key/regenerate', (_req: Request, res: Response) => {
   }
   const nextKey = generateApiKey16();
   writeApiKeyAtomic(nextKey);
-  void infinityFree.saveSetting('esp32_api_key', nextKey).catch(() => {});
   res.json({
     apiKey: nextKey,
     length: nextKey.length,
@@ -1353,24 +1326,8 @@ app.post('/api/upload', upload.array('files', MAX_FILES_PER_UPLOAD), async (req:
     result: undefined,
   }));
 
-  let cloudWarning: string | undefined;
-  if (infinityFree.isCloudConfigured()) {
-    try {
-      await Promise.all(
-        added.map(async (song, idx) => {
-          await infinityFree.uploadMediaFile(files[idx].path, song.filename, song.mimeType);
-          await infinityFree.upsertSong(song);
-        })
-      );
-    } catch (err) {
-      cloudWarning = err instanceof Error ? err.message : 'تم الحفظ مؤقتاً وتعذرت المزامنة مع InfinityFree';
-    }
-  }
-
   res.status(201).json({
     uploaded: added.map((song) => serializeSongFull(req, song)),
-    cloudSynced: infinityFree.isCloudConfigured() && !cloudWarning,
-    ...(cloudWarning ? { cloudWarning } : {}),
   });
 });
 
@@ -1618,20 +1575,8 @@ app.post('/api/upload/complete', async (req: Request, res: Response) => {
       result: undefined,
     }));
 
-    let cloudWarning: string | undefined;
-    if (infinityFree.isCloudConfigured()) {
-      try {
-        await infinityFree.uploadMediaFile(finalPath, finalFilename, session.mimeType);
-        await infinityFree.upsertSong(record);
-      } catch (err) {
-        cloudWarning = err instanceof Error ? err.message : 'تم الحفظ مؤقتاً وتعذرت المزامنة مع InfinityFree';
-      }
-    }
-
     res.status(201).json({
       song: serializeSongFull(req, record),
-      cloudSynced: infinityFree.isCloudConfigured() && !cloudWarning,
-      ...(cloudWarning ? { cloudWarning } : {}),
     });
   } catch {
     cleanupChunkSession(uploadId);
@@ -1833,20 +1778,8 @@ app.post('/api/import-url', async (req: Request, res: Response) => {
       result: undefined,
     }));
 
-    let cloudWarning: string | undefined;
-    if (infinityFree.isCloudConfigured()) {
-      try {
-        await infinityFree.uploadMediaFile(finalPath, finalFilename, finalMime);
-        await infinityFree.upsertSong(record);
-      } catch (err) {
-        cloudWarning = err instanceof Error ? err.message : 'تم الحفظ مؤقتاً وتعذرت المزامنة مع InfinityFree';
-      }
-    }
-
     res.status(201).json({
       song: serializeSongFull(req, record),
-      cloudSynced: infinityFree.isCloudConfigured() && !cloudWarning,
-      ...(cloudWarning ? { cloudWarning } : {}),
     });
   } catch (err) {
     if (tempPath && fs.existsSync(tempPath)) {
@@ -1943,16 +1876,6 @@ app.patch('/api/songs/:id', async (req: Request, res: Response) => {
     return;
   }
 
-  void infinityFree
-    .updateSong(id, {
-      title: typeof req.body?.title === 'string' ? outcome.song.title : undefined,
-      favorite: typeof req.body?.favorite === 'boolean' ? outcome.song.favorite : undefined,
-      duration: typeof req.body?.duration === 'number' ? outcome.song.duration : undefined,
-      notes: typeof req.body?.notes === 'string' ? outcome.song.notes || '' : undefined,
-      order: typeof req.body?.order === 'number' ? outcome.song.order : undefined,
-    })
-    .catch(() => {});
-
   res.json(serializeSongFull(req, outcome.song));
 });
 
@@ -1983,8 +1906,6 @@ app.delete('/api/songs/:id', async (req: Request, res: Response) => {
       // Ignore unlink race errors
     }
   }
-
-  void infinityFree.deleteSong(id, target.filename).catch(() => {});
 
   res.json({ deleted: true, id });
 });
@@ -2022,8 +1943,6 @@ app.post('/api/songs/reorder', async (req: Request, res: Response) => {
     }
     return { next, result: next };
   });
-
-  void infinityFree.reorderSongs(updatedList.map((s) => s.id)).catch(() => {});
 
   res.json({
     ok: true,
@@ -2070,14 +1989,6 @@ app.post('/api/songs/bulk', async (req: Request, res: Response) => {
       }
     }
 
-    void infinityFree
-      .bulkSongs(
-        'delete',
-        removedRecords.map((r) => r.id),
-        removedRecords.map((r) => r.filename)
-      )
-      .catch(() => {});
-
     res.json({
       ok: true,
       action: 'delete',
@@ -2099,8 +2010,6 @@ app.post('/api/songs/bulk', async (req: Request, res: Response) => {
     });
     return { next, result: { affected: touched.length, ids: touched } };
   });
-
-  void infinityFree.bulkSongs(action as 'favorite' | 'unfavorite', result.ids).catch(() => {});
 
   res.json({ ok: true, action, affected: result.affected, ids: result.ids });
 });
@@ -2221,15 +2130,6 @@ app.post(
       next: [...added, ...existing],
       result: undefined,
     }));
-
-    if (infinityFree.isCloudConfigured()) {
-      await Promise.all(
-        added.map(async (song, idx) => {
-          await infinityFree.uploadMediaFile(files[idx].path, song.filename, song.mimeType).catch(() => false);
-          await infinityFree.upsertSong(song).catch(() => {});
-        })
-      );
-    }
 
     const serialized = added.map((s) => {
       const url = buildAudioUrl(req, s.filename);
@@ -2386,11 +2286,6 @@ app.post('/api/ai/import-url', requireEsp32ApiKey, async (req: Request, res: Res
       result: undefined,
     }));
 
-    if (infinityFree.isCloudConfigured()) {
-      await infinityFree.uploadMediaFile(finalPath, finalFilename, finalMime).catch(() => false);
-      await infinityFree.upsertSong(record).catch(() => {});
-    }
-
     const url = buildAudioUrl(req, record.filename);
     res.status(201).json({
       ok: true,
@@ -2439,7 +2334,6 @@ app.delete('/api/ai/files/:id', requireEsp32ApiKey, async (req: Request, res: Re
       // ignore
     }
   }
-  void infinityFree.deleteSong(id, target.filename).catch(() => {});
   res.json({ ok: true, deleted: true, id });
 });
 
@@ -2513,8 +2407,6 @@ app.post('/api/ai/memory', requireEsp32ApiKey, async (req: Request, res: Respons
     return { next: [entry, ...filtered], result: undefined };
   });
 
-  void infinityFree.upsertMemory(entry).catch(() => {});
-
   res.status(201).json({ ok: true, entry });
 });
 
@@ -2530,229 +2422,7 @@ app.delete('/api/ai/memory/:key', requireEsp32ApiKey, async (req: Request, res: 
     res.status(404).json({ ok: false, error: 'السجل غير موجود في ذاكرة الذكاء الاصطناعي' });
     return;
   }
-  void infinityFree.deleteMemory(key).catch(() => {});
   res.json({ ok: true, deleted: true, key });
-});
-
-// =========================================================================
-// ADMIN AUTHENTICATION FOR INFINITYFREE SETTINGS PAGE (scrypt + Bearer token)
-// =========================================================================
-function extractAdminBearerToken(req: Request): string {
-  const auth = req.get('authorization');
-  if (auth && auth.toLowerCase().startsWith('bearer ')) {
-    return auth.slice(7).trim();
-  }
-  return '';
-}
-
-function requireAdminAuth(req: Request, res: Response, next: NextFunction): void {
-  const token = extractAdminBearerToken(req);
-  if (!verifyAdminToken(token)) {
-    res.status(401).json({
-      ok: false,
-      error: 'هذه الصفحة محمية. يرجى تسجيل الدخول بكلمة مرور الأدمن أولاً.',
-    });
-    return;
-  }
-  next();
-}
-
-app.get('/api/admin/status', (req: Request, res: Response) => {
-  const status = getAdminAuthStatus();
-  const authenticated = verifyAdminToken(extractAdminBearerToken(req));
-  res.json({ ...status, authenticated });
-});
-
-app.post('/api/admin/setup', async (req: Request, res: Response) => {
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  const result = claimFirstRunAdminPassword(password);
-  if (!result.ok) {
-    res.status(result.status).json({ ok: false, error: result.error });
-    return;
-  }
-  void infinityFree
-    .saveSetting('admin_passcode_hash', JSON.stringify(result.hashRecord))
-    .catch(() => {});
-  res.status(201).json({
-    ok: true,
-    token: result.token,
-    expiresIn: result.expiresIn,
-    source: 'claimed',
-  });
-});
-
-app.post('/api/admin/login', (req: Request, res: Response) => {
-  const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-  const result = loginAdminWithPassword(password, clientIp);
-  if (!result.ok) {
-    res.status(result.status).json({ ok: false, error: result.error });
-    return;
-  }
-  res.json({
-    ok: true,
-    token: result.token,
-    expiresIn: result.expiresIn,
-    ...getAdminAuthStatus(),
-  });
-});
-
-app.post('/api/admin/logout', (req: Request, res: Response) => {
-  revokeAdminToken(extractAdminBearerToken(req));
-  res.json({ ok: true });
-});
-
-app.post('/api/admin/change-password', requireAdminAuth, (req: Request, res: Response) => {
-  const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
-  const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
-  const result = changeClaimedAdminPassword(currentPassword, newPassword);
-  if (!result.ok) {
-    res.status(result.status).json({ ok: false, error: result.error });
-    return;
-  }
-  void infinityFree
-    .saveSetting('admin_passcode_hash', JSON.stringify(result.hashRecord))
-    .catch(() => {});
-  res.json({ ok: true, message: 'تم تحديث كلمة مرور الأدمن بنجاح.' });
-});
-
-// =========================================================================
-// INFINITYFREE PERMANENT CLOUD STORAGE MANAGEMENT API (Admin Protected)
-// =========================================================================
-const INFINITYFREE_DIR = path.resolve(__dirname, 'infinityfree');
-const DOWNLOADABLE_BRIDGE_FILES: Record<string, { filename: string; contentType: string }> = {
-  'api.php': { filename: 'api.php', contentType: 'text/plain; charset=utf-8' },
-  'config.php.example': { filename: 'config.php.example', contentType: 'text/plain; charset=utf-8' },
-  'schema.sql': { filename: 'schema.sql', contentType: 'text/plain; charset=utf-8' },
-  'README-AR.md': { filename: 'README-AR.md', contentType: 'text/markdown; charset=utf-8' },
-};
-
-app.get('/api/storage/status', requireAdminAuth, (_req: Request, res: Response) => {
-  const status = infinityFree.getStatus();
-  const localSongs = readSongs();
-  const localMemory = readAiMemory();
-  res.json({
-    ...status,
-    localFilesCount: localSongs.length,
-    localMemoryCount: localMemory.length,
-    localTotalSize: localSongs.reduce((sum, s) => sum + (s.size || 0), 0),
-    envPresence: {
-      INFINITYFREE_BRIDGE_URL: status.bridgeUrlSet,
-      INFINITYFREE_BRIDGE_SECRET: status.bridgeSecretSet,
-      INFINITYFREE_DB_HOST: status.mysqlHostSet,
-      INFINITYFREE_DB_PORT: Boolean(process.env.INFINITYFREE_DB_PORT),
-      INFINITYFREE_DB_NAME: status.mysqlDbSet,
-      INFINITYFREE_DB_USER: status.mysqlUserSet,
-      INFINITYFREE_DB_PASSWORD: status.mysqlPasswordSet,
-      INFINITYFREE_FTP_HOST: Boolean(process.env.INFINITYFREE_FTP_HOST),
-      INFINITYFREE_FTP_USER: Boolean(process.env.INFINITYFREE_FTP_USER),
-      INFINITYFREE_FTP_PASSWORD: Boolean(process.env.INFINITYFREE_FTP_PASSWORD),
-      INFINITYFREE_FTP_DIR: Boolean(process.env.INFINITYFREE_FTP_DIR),
-    },
-  });
-});
-
-app.post('/api/storage/test', requireAdminAuth, async (_req: Request, res: Response) => {
-  const result = await infinityFree.testConnection();
-  res.status(result.ok ? 200 : 400).json({
-    ...result,
-    status: infinityFree.getStatus(),
-  });
-});
-
-app.post('/api/storage/test-suite', requireAdminAuth, async (_req: Request, res: Response) => {
-  const { apiKey } = getEsp32ApiKeyInfo();
-  const report = await infinityFree.runFullDiagnostics(UPLOADS_DIR, Boolean(apiKey));
-  const status = infinityFree.getStatus();
-  const localSongs = readSongs();
-  const localMemory = readAiMemory();
-  res.status(200).json({
-    ...report,
-    status: {
-      ...status,
-      localFilesCount: localSongs.length,
-      localMemoryCount: localMemory.length,
-      localTotalSize: localSongs.reduce((sum, s) => sum + (s.size || 0), 0),
-      envPresence: report.envPresence,
-    },
-  });
-});
-
-app.post('/api/storage/sync', requireAdminAuth, async (_req: Request, res: Response) => {
-  if (infinityFree.getDbMode() === 'unconfigured') {
-    res.status(400).json({
-      ok: false,
-      error: 'لم يتم ضبط بيانات InfinityFree بعد. أضف بيانات الجسر أو قاعدة البيانات في متغيرات البيئة (Secrets) أولاً.',
-    });
-    return;
-  }
-
-  try {
-    const localSongs = readSongs();
-    const localMemory = readAiMemory();
-    const { apiKey } = getEsp32ApiKeyInfo();
-    const syncOutcome = await infinityFree.syncAllLocalToCloud(
-      localSongs,
-      localMemory,
-      UPLOADS_DIR,
-      apiKey
-    );
-
-    if (syncOutcome.snapshot) {
-      await mutateSongsAtomic((existing) => {
-        const byId = new Map<string, SongRecord>();
-        for (const s of syncOutcome.snapshot!.songs) byId.set(s.id, s);
-        for (const s of existing) {
-          if (!byId.has(s.id)) byId.set(s.id, s);
-        }
-        return { next: Array.from(byId.values()), result: undefined };
-      });
-      await mutateAiMemoryAtomic((existing) => {
-        const byKey = new Map<string, AiMemoryRecord>();
-        for (const e of syncOutcome.snapshot!.memory) byKey.set(e.key, e);
-        for (const e of existing) {
-          if (!byKey.has(e.key)) byKey.set(e.key, e);
-        }
-        return { next: Array.from(byKey.values()), result: undefined };
-      });
-    }
-
-    res.json({
-      ok: true,
-      pushedSongs: syncOutcome.pushedSongs,
-      pushedFiles: syncOutcome.pushedFiles,
-      pushedMemory: syncOutcome.pushedMemory,
-      totalCloudSongs: syncOutcome.snapshot?.songs.length ?? 0,
-      totalCloudMemory: syncOutcome.snapshot?.memory.length ?? 0,
-      status: infinityFree.getStatus(),
-    });
-  } catch (err) {
-    res.status(500).json({
-      ok: false,
-      error: err instanceof Error ? err.message : 'تعذرت المزامنة مع InfinityFree',
-      status: infinityFree.getStatus(),
-    });
-  }
-});
-
-app.get('/api/infinityfree/bridge/:file', requireAdminAuth, (req: Request, res: Response) => {
-  const key = req.params.file;
-  const spec = Object.prototype.hasOwnProperty.call(DOWNLOADABLE_BRIDGE_FILES, key)
-    ? DOWNLOADABLE_BRIDGE_FILES[key]
-    : null;
-  if (!spec) {
-    res.status(404).json({ error: 'الملف غير موجود' });
-    return;
-  }
-  const target = path.resolve(INFINITYFREE_DIR, spec.filename);
-  if (!target.startsWith(INFINITYFREE_DIR + path.sep) || !fs.existsSync(target)) {
-    res.status(404).json({ error: 'الملف غير متاح حالياً' });
-    return;
-  }
-  res.setHeader('Content-Type', spec.contentType);
-  res.setHeader('Content-Disposition', `attachment; filename="${spec.filename}"`);
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.sendFile(target);
 });
 
 // Error handler for Multer & API errors
@@ -2780,46 +2450,6 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   res.status(500).json({ error: 'حدث خطأ غير متوقع في الخادم' });
 });
 
-async function bootstrapFromInfinityFree(): Promise<void> {
-  if (infinityFree.getDbMode() === 'unconfigured') return;
-  try {
-    const snapshot = await infinityFree.loadAllFromCloud();
-    if (!snapshot) return;
-    if (snapshot.songs.length > 0) {
-      await mutateSongsAtomic((existing) => {
-        const byId = new Map<string, SongRecord>();
-        for (const s of snapshot.songs) byId.set(s.id, s);
-        for (const s of existing) {
-          if (!byId.has(s.id)) byId.set(s.id, s);
-        }
-        return { next: Array.from(byId.values()), result: undefined };
-      });
-    }
-    if (snapshot.memory.length > 0) {
-      await mutateAiMemoryAtomic((existing) => {
-        const byKey = new Map<string, AiMemoryRecord>();
-        for (const e of snapshot.memory) byKey.set(e.key, e);
-        for (const e of existing) {
-          if (!byKey.has(e.key)) byKey.set(e.key, e);
-        }
-        return { next: Array.from(byKey.values()), result: undefined };
-      });
-    }
-    if (snapshot.apiKey && !process.env.ESP32_API_KEY) {
-      writeApiKeyAtomic(snapshot.apiKey);
-    }
-    const cloudAdminHash = await infinityFree.getSetting('admin_passcode_hash').catch(() => null);
-    if (cloudAdminHash) {
-      hydrateAdminHashFromCloud(cloudAdminHash);
-    }
-    console.log(
-      `InfinityFree sync complete: ${snapshot.songs.length} files, ${snapshot.memory.length} memory entries`
-    );
-  } catch (err) {
-    console.warn('InfinityFree initial sync skipped:', err instanceof Error ? err.message : String(err));
-  }
-}
-
 async function startServer(): Promise<void> {
   if (process.env.NODE_ENV === 'production' && fs.existsSync(DIST_DIR)) {
     app.use(express.static(DIST_DIR));
@@ -2845,7 +2475,6 @@ async function startServer(): Promise<void> {
     if (ips.length > 0) {
       console.log(`Local LAN IP for ESP32: http://${ips[0]}:${PORT}`);
     }
-    void bootstrapFromInfinityFree();
   });
 
   server.on('error', (err) => {

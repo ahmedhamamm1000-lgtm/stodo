@@ -65,6 +65,8 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      // v0 serves the preview through sandbox and preview domains with rotating subdomains.
+      allowedHosts: ['.vercel.run', '.v0.build'],
     },
   };
 });

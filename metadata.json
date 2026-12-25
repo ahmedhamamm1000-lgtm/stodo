@@ -1,8 +1,0 @@
-{
-  "name": "Remix موجة صوت — منصة بث صوتي لـ ESP32",
-  "description": "منصة سحابية لاستضافة وبث الملفات الصوتية مع دعم HTTP Range Streaming وواجهات REST API وبحث ذكي بالعربية والإنجليزية مخصصة لأجهزة ESP32 والأوامر الصوتية.",
-  "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
-}

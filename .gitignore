@@ -6,6 +6,3 @@ coverage/
 *.log
 .env*
 !.env.example
-api-key.json
-songs.json
-uploads/

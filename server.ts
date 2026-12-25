@@ -1,3 +1,4 @@
+import './src/server/env.ts';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
@@ -8,35 +9,31 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import dns from 'node:dns';
 import net from 'node:net';
-import 'dotenv/config';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { buildFullApiManifest } from './src/utils/apiManifest.ts';
-
-type MediaCategory = 'audio' | 'video' | 'image' | 'document';
-
-interface SongRecord {
-  id: string;
-  title: string;
-  originalName: string;
-  filename: string;
-  size: number;
-  mimeType: string;
-  mediaType?: MediaCategory;
-  uploadedAt: string;
-  source?: 'upload' | 'url';
-  sourceUrl?: string;
-  favorite?: boolean;
-  duration?: number;
-  notes?: string;
-  order?: number;
-}
-
-interface AiMemoryRecord {
-  key: string;
-  value: string;
-  tags: string[];
-  updatedAt: string;
-}
+import { deleteBlobByUrl, isBlobStorageConfigured, uploadMediaToBlob } from './src/server/blob.ts';
+import {
+  countAiMemory,
+  deleteAiMemoryByKey,
+  deleteSongById,
+  deleteSongsByIds,
+  findAiMemoryByKey,
+  findSongByFilename,
+  findSongById,
+  getSetting,
+  getSongsStats,
+  insertSongs,
+  listAiMemory,
+  listSongs,
+  reorderSongs,
+  setSetting,
+  setSongsFavorite,
+  updateSongById,
+  upsertAiMemory,
+  type SongUpdateFields,
+} from './src/server/db.ts';
+import type { AiMemoryRecord, MediaCategory, SongRecord } from './src/server/models.ts';
 
 interface MatchCandidate {
   song: SongRecord;
@@ -50,10 +47,7 @@ const PORT =
   process.env.NODE_ENV === 'production'
     ? Number(process.env.PORT) || 3000
     : Number(process.env.DEV_PORT) || 3000;
-const UPLOADS_DIR = path.resolve(__dirname, 'uploads');
-const SONGS_DB_PATH = path.resolve(__dirname, 'songs.json');
-const AI_MEMORY_DB_PATH = path.resolve(__dirname, 'ai-memory.json');
-const API_KEY_DB_PATH = path.resolve(__dirname, 'api-key.json');
+const TEMP_UPLOADS_DIR = path.join(os.tmpdir(), 'mawjat-sawt-uploads');
 const DIST_DIR = path.resolve(__dirname, 'dist');
 const MAX_FILE_SIZE_BYTES = 250 * 1024 * 1024; // 250 MB per file
 const MAX_FILES_PER_UPLOAD = 20;
@@ -188,19 +182,11 @@ function inferMediaType(filename: string, mimeType?: string): MediaCategory {
   return 'audio';
 }
 
-function ensureStorageReady(): void {
-  if (!fs.existsSync(UPLOADS_DIR)) {
-    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
-  }
-  if (!fs.existsSync(SONGS_DB_PATH)) {
-    fs.writeFileSync(SONGS_DB_PATH, '[]\n', 'utf8');
-  }
-  if (!fs.existsSync(AI_MEMORY_DB_PATH)) {
-    fs.writeFileSync(AI_MEMORY_DB_PATH, '[]\n', 'utf8');
+function ensureTempUploadsDir(): void {
+  if (!fs.existsSync(TEMP_UPLOADS_DIR)) {
+    fs.mkdirSync(TEMP_UPLOADS_DIR, { recursive: true });
   }
 }
-
-ensureStorageReady();
 
 function generateApiKey16(): string {
   let out = '';
@@ -210,38 +196,36 @@ function generateApiKey16(): string {
   return out;
 }
 
-function writeApiKeyAtomic(key: string): void {
-  const tempPath = `${API_KEY_DB_PATH}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  fs.writeFileSync(
-    tempPath,
-    `${JSON.stringify({ key, updatedAt: new Date().toISOString() }, null, 2)}\n`,
-    'utf8'
-  );
-  fs.renameSync(tempPath, API_KEY_DB_PATH);
+async function writeEsp32ApiKey(key: string): Promise<void> {
+  await setSetting('esp32_api_key', key);
 }
 
-function getEsp32ApiKeyInfo(): { apiKey: string; source: 'env' | 'generated' } {
+async function getEsp32ApiKeyInfo(): Promise<{ apiKey: string; source: 'env' | 'generated' }> {
   const envKey = (process.env.ESP32_API_KEY || '').trim();
   if (envKey.length > 0) {
     return { apiKey: envKey, source: 'env' };
   }
   try {
-    if (fs.existsSync(API_KEY_DB_PATH)) {
-      const parsed = JSON.parse(fs.readFileSync(API_KEY_DB_PATH, 'utf8')) as { key?: unknown };
-      if (typeof parsed.key === 'string' && parsed.key.trim().length > 0) {
-        return { apiKey: parsed.key.trim(), source: 'generated' };
-      }
+    const stored = (await getSetting('esp32_api_key'))?.trim();
+    if (stored && stored.length > 0) {
+      return { apiKey: stored, source: 'generated' };
     }
   } catch {
-    // Regenerate below if unreadable
+    // Database unavailable — fall through to an ephemeral key
   }
   const fresh = generateApiKey16();
-  writeApiKeyAtomic(fresh);
+  try {
+    await writeEsp32ApiKey(fresh);
+  } catch {
+    // Keep the generated key in memory even if persistence fails
+  }
   return { apiKey: fresh, source: 'generated' };
 }
 
 // Ensure a 16-char alphanumeric ESP32 API key exists immediately at startup
-getEsp32ApiKeyInfo();
+void getEsp32ApiKeyInfo().catch((err) => {
+  console.error('[v0] Failed to initialize ESP32 API key:', err instanceof Error ? err.message : err);
+});
 
 function extractRequestApiKey(req: Request): string {
   const headerKey = req.get('x-api-key');
@@ -267,103 +251,30 @@ function verifyApiKeyConstantTime(provided: string, expected: string): boolean {
 }
 
 function requireEsp32ApiKey(req: Request, res: Response, next: NextFunction): void {
-  const provided = extractRequestApiKey(req);
-  const { apiKey } = getEsp32ApiKeyInfo();
-  if (!provided || !verifyApiKeyConstantTime(provided, apiKey)) {
-    res.status(401).json({
-      ok: false,
-      error: 'رمز API غير صحيح أو مفقود. أرسله عبر X-API-Key أو المعامل ?key=',
-    });
-    return;
-  }
-  next();
-}
-
-let dbWriteChain: Promise<void> = Promise.resolve();
-
-function readSongs(): SongRecord[] {
-  try {
-    ensureStorageReady();
-    const raw = fs.readFileSync(SONGS_DB_PATH, 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is SongRecord =>
-        Boolean(item) &&
-        typeof item === 'object' &&
-        typeof (item as SongRecord).id === 'string' &&
-        typeof (item as SongRecord).title === 'string' &&
-        typeof (item as SongRecord).filename === 'string'
-    );
-  } catch {
-    return [];
-  }
-}
-
-function mutateSongsAtomic<T>(
-  mutator: (songs: SongRecord[]) => { next?: SongRecord[]; result: T }
-): Promise<T> {
-  let outcome!: T;
-  const op = dbWriteChain.then(async () => {
-    ensureStorageReady();
-    const current = readSongs();
-    const { next, result } = mutator(current);
-    outcome = result;
-    if (next !== undefined) {
-      const tempPath = `${SONGS_DB_PATH}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-      await fs.promises.writeFile(tempPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-      await fs.promises.rename(tempPath, SONGS_DB_PATH);
+  void (async () => {
+    try {
+      const provided = extractRequestApiKey(req);
+      const { apiKey } = await getEsp32ApiKeyInfo();
+      if (!provided || !verifyApiKeyConstantTime(provided, apiKey)) {
+        res.status(401).json({
+          ok: false,
+          error: 'رمز API غير صحيح أو مفقود. أرسله عبر X-API-Key أو المعامل ?key=',
+        });
+        return;
+      }
+      next();
+    } catch (err) {
+      next(err);
     }
-    return outcome;
-  });
-  dbWriteChain = op.then(
-    () => undefined,
-    () => undefined
-  );
-  return op;
+  })();
 }
 
-let aiMemoryWriteChain: Promise<void> = Promise.resolve();
+type AsyncRouteHandler = (req: Request, res: Response, next: NextFunction) => Promise<unknown>;
 
-function readAiMemory(): AiMemoryRecord[] {
-  try {
-    ensureStorageReady();
-    const raw = fs.readFileSync(AI_MEMORY_DB_PATH, 'utf8');
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is AiMemoryRecord =>
-        Boolean(item) &&
-        typeof item === 'object' &&
-        typeof (item as AiMemoryRecord).key === 'string' &&
-        typeof (item as AiMemoryRecord).value === 'string'
-    );
-  } catch {
-    return [];
-  }
-}
-
-function mutateAiMemoryAtomic<T>(
-  mutator: (entries: AiMemoryRecord[]) => { next?: AiMemoryRecord[]; result: T }
-): Promise<T> {
-  let outcome!: T;
-  const op = aiMemoryWriteChain.then(async () => {
-    ensureStorageReady();
-    const current = readAiMemory();
-    const { next, result } = mutator(current);
-    outcome = result;
-    if (next !== undefined) {
-      const tempPath = `${AI_MEMORY_DB_PATH}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-      await fs.promises.writeFile(tempPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-      await fs.promises.rename(tempPath, AI_MEMORY_DB_PATH);
-    }
-    return outcome;
-  });
-  aiMemoryWriteChain = op.then(
-    () => undefined,
-    () => undefined
-  );
-  return op;
+function asyncRoute(handler: AsyncRouteHandler) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    Promise.resolve(handler(req, res, next)).catch(next);
+  };
 }
 
 function decodeOriginalFilename(rawName: string): string {
@@ -396,25 +307,6 @@ function extractCleanTitle(filename: string): string {
 
 function sanitizeTitleInput(raw: string): string {
   return raw.replace(/[\u0000-\u001F\u007F]/g, '').replace(/\s+/g, ' ').trim().slice(0, 140);
-}
-
-function getSafeUploadPath(filename: string): string | null {
-  if (!filename || filename.includes('/') || filename.includes('\\') || filename.includes('\0')) {
-    return null;
-  }
-  const base = path.basename(filename);
-  if (!base || base !== filename || base.startsWith('.')) {
-    return null;
-  }
-  const ext = path.extname(base).toLowerCase();
-  if (!ALLOWED_EXTENSIONS.has(ext)) {
-    return null;
-  }
-  const resolved = path.resolve(UPLOADS_DIR, base);
-  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) {
-    return null;
-  }
-  return resolved;
 }
 
 function getBaseUrl(req: Request): string {
@@ -829,11 +721,11 @@ function scoreSongMatch(rawQuery: string, title: string, originalName: string): 
   return Math.max(titleScore, origScore);
 }
 
-// Configure Multer disk storage with safe random filenames
+// Multer stages incoming files on local temp disk; handlers then move them to Vercel Blob
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => {
-    ensureStorageReady();
-    cb(null, UPLOADS_DIR);
+    ensureTempUploadsDir();
+    cb(null, TEMP_UPLOADS_DIR);
   },
   filename: (_req, file, cb) => {
     const decoded = decodeOriginalFilename(file.originalname);
@@ -897,7 +789,7 @@ const publicCors = cors({
 app.use(publicCors);
 app.use(express.json({ limit: '1mb' }));
 
-// Static audio file serving with explicit HTTP Range Requests / Streaming (206 Partial Content)
+// Media serving: proxies Vercel Blob with HTTP Range (206 Partial Content) passthrough
 async function streamAudioFile(req: Request, res: Response): Promise<void> {
   try {
     const requested = req.params.filename;
@@ -914,112 +806,82 @@ async function streamAudioFile(req: Request, res: Response): Promise<void> {
       return;
     }
 
-    const filePath = getSafeUploadPath(decodedName);
-    if (!filePath) {
+    const song = await findSongByFilename(decodedName);
+    if (!song || !song.blobUrl) {
       res.status(404).json({ error: 'الملف الصوتي غير موجود' });
       return;
     }
 
-    if (!fs.existsSync(filePath)) {
-      res.status(404).json({ error: 'الملف الصوتي غير موجود' });
+    const ext = path.extname(decodedName).toLowerCase();
+    const contentType = MIME_BY_EXT[ext] || song.mimeType || 'audio/mpeg';
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    const forceAttachment = req.query.download === '1' || !INLINE_SAFE_EXTENSIONS.has(ext);
+    if (forceAttachment) {
+      res.setHeader('Content-Disposition', buildSafeDownloadDisposition(song.title || 'file', ext));
+    }
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    const upstreamHeaders: Record<string, string> = {};
+    if (typeof req.headers.range === 'string' && req.headers.range.trim()) {
+      upstreamHeaders.Range = req.headers.range.trim();
+    }
+
+    let upstream: globalThis.Response;
+    try {
+      upstream = await fetch(song.blobUrl, {
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        headers: upstreamHeaders,
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err instanceof Error && err.name === 'AbortError') return;
+      if (!res.headersSent) res.status(502).json({ error: 'تعذر الوصول إلى تخزين الملفات السحابي' });
       return;
     }
 
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) {
-      res.status(404).json({ error: 'الملف الصوتي غير موجود' });
+    if (upstream.status === 416) {
+      const upstreamRange = upstream.headers.get('content-range');
+      if (upstreamRange) res.setHeader('Content-Range', upstreamRange);
+      await upstream.body?.cancel().catch(() => {});
+      res.status(416).end();
       return;
     }
 
-  const fileSize = stat.size;
-  const ext = path.extname(filePath).toLowerCase();
-  const contentType = MIME_BY_EXT[ext] || 'audio/mpeg';
-  const rangeHeader = req.headers.range;
-
-  res.setHeader('Content-Type', contentType);
-  res.setHeader('Accept-Ranges', 'bytes');
-  res.setHeader('Cache-Control', 'public, max-age=3600');
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-
-  const forceAttachment = req.query.download === '1' || !INLINE_SAFE_EXTENSIONS.has(ext);
-  if (forceAttachment) {
-    const matchedSong = readSongs().find((song) => song.filename === decodedName);
-    res.setHeader(
-      'Content-Disposition',
-      buildSafeDownloadDisposition(matchedSong?.title || 'file', ext)
-    );
-  }
-
-  if (rangeHeader) {
-    const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
-    if (!match) {
-      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+    if (!upstream.ok) {
+      await upstream.body?.cancel().catch(() => {});
+      res.status(502).json({ error: 'تعذر بث الملف المطلوب' });
       return;
     }
 
-    const startStr = match[1];
-    const endStr = match[2];
-    let start: number;
-    let end: number;
-
-    if (startStr === '' && endStr !== '') {
-      const suffixLen = Number.parseInt(endStr, 10);
-      if (Number.isNaN(suffixLen) || suffixLen <= 0) {
-        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
-        return;
-      }
-      start = Math.max(0, fileSize - suffixLen);
-      end = fileSize - 1;
-    } else {
-      start = startStr === '' ? 0 : Number.parseInt(startStr, 10);
-      end = endStr === '' ? fileSize - 1 : Number.parseInt(endStr, 10);
+    res.status(upstream.status);
+    for (const headerName of ['content-range', 'content-length', 'accept-ranges']) {
+      const value = upstream.headers.get(headerName);
+      if (value) res.setHeader(headerName, value);
     }
 
-    if (
-      Number.isNaN(start) ||
-      Number.isNaN(end) ||
-      start < 0 ||
-      end < start ||
-      start >= fileSize
-    ) {
-      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
-      return;
-    }
-
-    end = Math.min(end, fileSize - 1);
-    const chunkSize = end - start + 1;
-
-    res.status(206);
-    res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
-    res.setHeader('Content-Length', String(chunkSize));
-
-    if (req.method === 'HEAD') {
+    if (req.method === 'HEAD' || !upstream.body) {
+      await upstream.body?.cancel().catch(() => {});
       res.end();
       return;
     }
 
-    const stream = fs.createReadStream(filePath, { start, end });
-    stream.on('error', () => {
+    const nodeStream = Readable.fromWeb(
+      upstream.body as unknown as Parameters<typeof Readable.fromWeb>[0]
+    );
+    nodeStream.on('error', () => {
       if (!res.headersSent) res.status(500).end();
     });
-    stream.pipe(res);
-    return;
-  }
-
-  res.status(200);
-  res.setHeader('Content-Length', String(fileSize));
-
-  if (req.method === 'HEAD') {
-    res.end();
-    return;
-  }
-
-    const stream = fs.createReadStream(filePath);
-    stream.on('error', () => {
-      if (!res.headersSent) res.status(500).end();
-    });
-    stream.pipe(res);
+    nodeStream.pipe(res);
   } catch {
     if (!res.headersSent) {
       res.status(500).json({ error: 'تعذر بث الملف المطلوب' });
@@ -1035,40 +897,46 @@ app.head('/uploads/:filename', (req: Request, res: Response) => {
 });
 
 // REST API: ESP32 API key management (for dashboard)
-app.get('/api/esp32/key', (_req: Request, res: Response) => {
-  const info = getEsp32ApiKeyInfo();
-  res.json({
-    apiKey: info.apiKey,
-    length: info.apiKey.length,
-    source: info.source,
-    headerName: 'X-API-Key',
-  });
-});
-
-app.post('/api/esp32/key/regenerate', (_req: Request, res: Response) => {
-  const current = getEsp32ApiKeyInfo();
-  if (current.source === 'env') {
-    res.status(409).json({
-      error: 'الرمز الحالي مضبوط عبر متغير البيئة ESP32_API_KEY ولا يمكن تغييره من الواجهة.',
+app.get(
+  '/api/esp32/key',
+  asyncRoute(async (_req: Request, res: Response) => {
+    const info = await getEsp32ApiKeyInfo();
+    res.json({
+      apiKey: info.apiKey,
+      length: info.apiKey.length,
+      source: info.source,
+      headerName: 'X-API-Key',
     });
-    return;
-  }
-  const nextKey = generateApiKey16();
-  writeApiKeyAtomic(nextKey);
-  res.json({
-    apiKey: nextKey,
-    length: nextKey.length,
-    source: 'generated',
-    headerName: 'X-API-Key',
-  });
-});
+  })
+);
+
+app.post(
+  '/api/esp32/key/regenerate',
+  asyncRoute(async (_req: Request, res: Response) => {
+    const current = await getEsp32ApiKeyInfo();
+    if (current.source === 'env') {
+      res.status(409).json({
+        error: 'الرمز الحالي مضبوط عبر متغير البيئة ESP32_API_KEY ولا يمكن تغييره من الواجهة.',
+      });
+      return;
+    }
+    const nextKey = generateApiKey16();
+    await writeEsp32ApiKey(nextKey);
+    res.json({
+      apiKey: nextKey,
+      length: nextKey.length,
+      source: 'generated',
+      headerName: 'X-API-Key',
+    });
+  })
+);
 
 // REST API: Key-protected full files/media list for ESP32 & AI (requires 16-char alphanumeric API key)
-app.get('/api/esp32/songs', requireEsp32ApiKey, (req: Request, res: Response) => {
+app.get('/api/esp32/songs', requireEsp32ApiKey, asyncRoute(async (req: Request, res: Response) => {
   const validTypes = new Set(['audio', 'video', 'image', 'document']);
   const rawType = typeof req.query.type === 'string' ? req.query.type : '';
   const typeFilter = validTypes.has(rawType) ? (rawType as MediaCategory) : null;
-  const allSongs = readSongs();
+  const allSongs = await listSongs();
   const songs = typeFilter
     ? allSongs.filter((s) => (s.mediaType || inferMediaType(s.filename, s.mimeType)) === typeFilter)
     : allSongs;
@@ -1086,10 +954,10 @@ app.get('/api/esp32/songs', requireEsp32ApiKey, (req: Request, res: Response) =>
       downloadUrl: `${buildAudioUrl(req, song.filename)}?download=1`,
     })),
   });
-});
+}));
 
 // REST API: Key-protected fuzzy search for ESP32
-app.get('/api/esp32/search', requireEsp32ApiKey, (req: Request, res: Response) => {
+app.get('/api/esp32/search', requireEsp32ApiKey, asyncRoute(async (req: Request, res: Response) => {
   const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   const typeFilter =
     req.query.type === 'audio' || req.query.type === 'video' ? req.query.type : null;
@@ -1099,7 +967,7 @@ app.get('/api/esp32/search', requireEsp32ApiKey, (req: Request, res: Response) =
     return;
   }
 
-  const allSongs = readSongs();
+  const allSongs = await listSongs();
   const songs = typeFilter
     ? allSongs.filter((s) => (s.mediaType || inferMediaType(s.filename, s.mimeType)) === typeFilter)
     : allSongs;
@@ -1122,13 +990,13 @@ app.get('/api/esp32/search', requireEsp32ApiKey, (req: Request, res: Response) =
     type: best.song.mediaType || inferMediaType(best.song.filename, best.song.mimeType),
     url: buildAudioUrl(req, best.song.filename),
   });
-});
+}));
 
 // REST API: Key-protected random track for ESP32
-app.get('/api/esp32/random', requireEsp32ApiKey, (req: Request, res: Response) => {
+app.get('/api/esp32/random', requireEsp32ApiKey, asyncRoute(async (req: Request, res: Response) => {
   const typeFilter =
     req.query.type === 'audio' || req.query.type === 'video' ? req.query.type : null;
-  const allSongs = readSongs();
+  const allSongs = await listSongs();
   const songs = typeFilter
     ? allSongs.filter((s) => (s.mediaType || inferMediaType(s.filename, s.mimeType)) === typeFilter)
     : allSongs;
@@ -1145,13 +1013,13 @@ app.get('/api/esp32/random', requireEsp32ApiKey, (req: Request, res: Response) =
     type: picked.mediaType || inferMediaType(picked.filename, picked.mimeType),
     url: buildAudioUrl(req, picked.filename),
   });
-});
+}));
 
 // REST API: Lightweight list for ESP32 (or full details with ?full=1 for dashboard)
-app.get('/api/songs', (req: Request, res: Response) => {
+app.get('/api/songs', asyncRoute(async (req: Request, res: Response) => {
   const providedKey = extractRequestApiKey(req);
   if (providedKey) {
-    const { apiKey } = getEsp32ApiKeyInfo();
+    const { apiKey } = await getEsp32ApiKeyInfo();
     if (!verifyApiKeyConstantTime(providedKey, apiKey)) {
       res.status(401).json({ ok: false, error: 'رمز API غير صحيح' });
       return;
@@ -1160,7 +1028,7 @@ app.get('/api/songs', (req: Request, res: Response) => {
 
   const typeFilter =
     req.query.type === 'audio' || req.query.type === 'video' ? req.query.type : null;
-  const allSongs = readSongs();
+  const allSongs = await listSongs();
   const songs = typeFilter
     ? allSongs.filter((s) => (s.mediaType || inferMediaType(s.filename, s.mimeType)) === typeFilter)
     : allSongs;
@@ -1183,10 +1051,10 @@ app.get('/api/songs', (req: Request, res: Response) => {
     url: buildAudioUrl(req, song.filename),
   }));
   res.json(leanList);
-});
+}));
 
 // REST API: Fuzzy Arabic & English search for ESP32 AI voice commands
-app.get('/api/search', (req: Request, res: Response) => {
+app.get('/api/search', asyncRoute(async (req: Request, res: Response) => {
   const rawQuery = typeof req.query.q === 'string' ? req.query.q.trim() : '';
   const includeDebug = req.query.debug === '1';
   const typeFilter =
@@ -1197,7 +1065,7 @@ app.get('/api/search', (req: Request, res: Response) => {
     return;
   }
 
-  const allSongs = readSongs();
+  const allSongs = await listSongs();
   const songs = typeFilter
     ? allSongs.filter((s) => (s.mediaType || inferMediaType(s.filename, s.mimeType)) === typeFilter)
     : allSongs;
@@ -1242,13 +1110,13 @@ app.get('/api/search', (req: Request, res: Response) => {
   }
 
   res.json(payload);
-});
+}));
 
 // REST API: Random song endpoint for ESP32 voice command
-app.get('/api/random', (req: Request, res: Response) => {
+app.get('/api/random', asyncRoute(async (req: Request, res: Response) => {
   const typeFilter =
     req.query.type === 'audio' || req.query.type === 'video' ? req.query.type : null;
-  const allSongs = readSongs();
+  const allSongs = await listSongs();
   const songs = typeFilter
     ? allSongs.filter((s) => (s.mediaType || inferMediaType(s.filename, s.mimeType)) === typeFilter)
     : allSongs;
@@ -1264,7 +1132,7 @@ app.get('/api/random', (req: Request, res: Response) => {
     title: picked.title,
     url: buildAudioUrl(req, picked.filename),
   });
-});
+}));
 
 // REST API: Local network / server info for ESP32 setup hints
 app.get('/api/network', (req: Request, res: Response) => {
@@ -1275,10 +1143,42 @@ app.get('/api/network', (req: Request, res: Response) => {
   });
 });
 
+// REST API: Cloud persistence status (Neon database + Vercel Blob storage)
+app.get(
+  '/api/cloud/stats',
+  asyncRoute(async (_req: Request, res: Response) => {
+    try {
+      const stats = await getSongsStats();
+      const memoryCount = await countAiMemory();
+      res.json({
+        ok: true,
+        storage: {
+          provider: 'Vercel Blob',
+          configured: isBlobStorageConfigured(),
+          filesCount: stats.count,
+          totalBytes: stats.totalBytes,
+        },
+        database: {
+          provider: 'Neon Postgres',
+          connected: true,
+          songsCount: stats.count,
+          memoryCount,
+        },
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      res.status(503).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'تعذر الاتصال بالتخزين السحابي',
+      });
+    }
+  })
+);
+
 // REST API: Upload single or multiple audio files
-app.post('/api/upload', upload.array('files', MAX_FILES_PER_UPLOAD), async (req: Request, res: Response) => {
-  const files = req.files as Express.Multer.File[] | undefined;
-  if (!files || files.length === 0) {
+app.post('/api/upload', upload.array('files', MAX_FILES_PER_UPLOAD), asyncRoute(async (req: Request, res: Response) => {
+  const files = (req.files as Express.Multer.File[] | undefined) || [];
+  if (files.length === 0) {
     res.status(400).json({ error: 'يرجى اختيار ملف صوتي واحد على الأقل للرفع' });
     return;
   }
@@ -1301,35 +1201,42 @@ app.post('/api/upload', upload.array('files', MAX_FILES_PER_UPLOAD), async (req:
   }
 
   const nowIso = new Date().toISOString();
-  const added: SongRecord[] = files.map((file, idx) => {
-    const decodedName = decodeOriginalFilename(file.originalname);
-    const ext = path.extname(file.filename).toLowerCase();
-    const customTitle = sanitizeTitleInput(parsedTitles[idx] || '');
-    const title = customTitle || extractCleanTitle(decodedName);
-    const resolvedMime = MIME_BY_EXT[ext] || file.mimetype || 'audio/mpeg';
-    return {
-      id: crypto.randomUUID().slice(0, 8),
-      title,
-      originalName: decodedName,
-      filename: file.filename,
-      size: file.size,
-      mimeType: resolvedMime,
-      mediaType: inferMediaType(file.filename, resolvedMime),
-      uploadedAt: nowIso,
-      source: 'upload' as const,
-      favorite: false,
-    };
-  });
+  const added: SongRecord[] = [];
+  try {
+    for (const [idx, file] of files.entries()) {
+      const decodedName = decodeOriginalFilename(file.originalname);
+      const ext = path.extname(file.filename).toLowerCase();
+      const customTitle = sanitizeTitleInput(parsedTitles[idx] || '');
+      const title = customTitle || extractCleanTitle(decodedName);
+      const resolvedMime = MIME_BY_EXT[ext] || file.mimetype || 'audio/mpeg';
+      const blobUrl = await uploadMediaToBlob(file.path, file.filename, resolvedMime);
+      added.push({
+        id: crypto.randomUUID().slice(0, 8),
+        title,
+        originalName: decodedName,
+        filename: file.filename,
+        blobUrl,
+        size: file.size,
+        mimeType: resolvedMime,
+        mediaType: inferMediaType(file.filename, resolvedMime),
+        uploadedAt: nowIso,
+        source: 'upload' as const,
+        favorite: false,
+      });
+    }
+  } catch (err) {
+    await Promise.all(files.map((file) => fs.promises.unlink(file.path).catch(() => undefined)));
+    for (const song of added) await deleteBlobByUrl(song.blobUrl);
+    throw err;
+  }
 
-  await mutateSongsAtomic((existing) => ({
-    next: [...added, ...existing],
-    result: undefined,
-  }));
+  await Promise.all(files.map((file) => fs.promises.unlink(file.path).catch(() => undefined)));
+  await insertSongs(added);
 
   res.status(201).json({
     uploaded: added.map((song) => serializeSongFull(req, song)),
   });
-});
+}));
 
 // ---- Chunked Upload API (bypasses proxy request body size caps like 32MB on Cloud Run) ----
 const CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB per chunk
@@ -1354,8 +1261,9 @@ const chunkSessions = new Map<string, ChunkUploadSession>();
 
 function getSafeTempChunkPath(uploadId: string): string | null {
   if (!UUID_REGEX.test(uploadId)) return null;
-  const resolved = path.resolve(UPLOADS_DIR, `.chunk-${uploadId}.part`);
-  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) return null;
+  ensureTempUploadsDir();
+  const resolved = path.resolve(TEMP_UPLOADS_DIR, `.chunk-${uploadId}.part`);
+  if (!resolved.startsWith(TEMP_UPLOADS_DIR + path.sep)) return null;
   return resolved;
 }
 
@@ -1413,7 +1321,7 @@ app.post('/api/upload/init', (req: Request, res: Response) => {
 
   const uploadId = crypto.randomUUID();
   const tempFilename = `.chunk-${uploadId}.part`;
-  ensureStorageReady();
+  ensureTempUploadsDir();
   const safeTemp = getSafeTempChunkPath(uploadId);
   if (!safeTemp) {
     res.status(500).json({ error: 'تعذر تهيئة مساحة التخزين المؤقتة' });
@@ -1547,21 +1455,16 @@ app.post('/api/upload/complete', async (req: Request, res: Response) => {
     }
 
     const finalFilename = `${crypto.randomUUID()}${session.ext}`;
-    const finalPath = getSafeUploadPath(finalFilename);
-    if (!finalPath) {
-      cleanupChunkSession(uploadId);
-      res.status(500).json({ error: 'تعذر حفظ الملف على الخادم' });
-      return;
-    }
-
-    await fs.promises.rename(safeTemp, finalPath);
+    const blobUrl = await uploadMediaToBlob(safeTemp, finalFilename, session.mimeType);
     chunkSessions.delete(uploadId);
+    await fs.promises.unlink(safeTemp).catch(() => undefined);
 
     const record: SongRecord = {
       id: crypto.randomUUID().slice(0, 8),
       title: session.title,
       originalName: session.originalName,
       filename: finalFilename,
+      blobUrl,
       size: stat.size,
       mimeType: session.mimeType,
       mediaType: inferMediaType(finalFilename, session.mimeType),
@@ -1570,10 +1473,7 @@ app.post('/api/upload/complete', async (req: Request, res: Response) => {
       favorite: false,
     };
 
-    await mutateSongsAtomic((existing) => ({
-      next: [record, ...existing],
-      result: undefined,
-    }));
+    await insertSongs([record]);
 
     res.status(201).json({
       song: serializeSongFull(req, record),
@@ -1684,8 +1584,8 @@ app.post('/api/import-url', async (req: Request, res: Response) => {
     const headerFilename = parseFilenameFromContentDisposition(response.headers.get('content-disposition'));
     const candidateName = headerFilename || urlFilename || 'media.mp3';
 
-    ensureStorageReady();
-    tempPath = path.resolve(UPLOADS_DIR, `.tmp-${crypto.randomUUID()}.part`);
+    ensureTempUploadsDir();
+    tempPath = path.resolve(TEMP_UPLOADS_DIR, `.tmp-${crypto.randomUUID()}.part`);
 
     const writeStream = fs.createWriteStream(tempPath);
     const reader = response.body.getReader();
@@ -1744,14 +1644,6 @@ app.post('/api/import-url', async (req: Request, res: Response) => {
     }
 
     const finalFilename = `${crypto.randomUUID()}${resolvedExt}`;
-    const finalPath = getSafeUploadPath(finalFilename);
-    if (!finalPath) {
-      throw new Error('تعذر حفظ الملف على الخادم');
-    }
-
-    await fs.promises.rename(tempPath, finalPath);
-    tempPath = null;
-
     const cleanOriginalName = path.extname(candidateName)
       ? candidateName
       : `${candidateName}${resolvedExt}`;
@@ -1759,11 +1651,16 @@ app.post('/api/import-url', async (req: Request, res: Response) => {
     const finalTitle = customTitle || extractCleanTitle(cleanOriginalName);
     const finalMime = MIME_BY_EXT[resolvedExt] || 'audio/mpeg';
 
+    const blobUrl = await uploadMediaToBlob(tempPath, finalFilename, finalMime);
+    await fs.promises.unlink(tempPath).catch(() => undefined);
+    tempPath = null;
+
     const record: SongRecord = {
       id: crypto.randomUUID().slice(0, 8),
       title: finalTitle,
       originalName: cleanOriginalName,
       filename: finalFilename,
+      blobUrl,
       size: downloadedBytes,
       mimeType: finalMime,
       mediaType: inferMediaType(finalFilename, finalMime),
@@ -1773,10 +1670,7 @@ app.post('/api/import-url', async (req: Request, res: Response) => {
       favorite: false,
     };
 
-    await mutateSongsAtomic((existing) => ({
-      next: [record, ...existing],
-      result: undefined,
-    }));
+    await insertSongs([record]);
 
     res.status(201).json({
       song: serializeSongFull(req, record),
@@ -1803,115 +1697,89 @@ app.post('/api/import-url', async (req: Request, res: Response) => {
 });
 
 // REST API: Update phonetic title, favorite status, or measured duration for a song
-app.patch('/api/songs/:id', async (req: Request, res: Response) => {
+app.patch('/api/songs/:id', asyncRoute(async (req: Request, res: Response) => {
   const id = req.params.id;
-  const outcome = await mutateSongsAtomic<
-    | { status: 404; error: string }
-    | { status: 400; error: string }
-    | { status: 200; song: SongRecord }
-  >((songs) => {
-    const idx = songs.findIndex((song) => song.id === id);
-    if (idx === -1) {
-      return { result: { status: 404, error: 'الأغنية غير موجودة' } };
-    }
-
-    const nextSong: SongRecord = { ...songs[idx] };
-    let changed = false;
-
-    if (typeof req.body?.title === 'string') {
-      const cleanTitle = sanitizeTitleInput(req.body.title);
-      if (!cleanTitle) {
-        return { result: { status: 400, error: 'يرجى إدخال اسم صوتي صالح للأغنية' } };
-      }
-      nextSong.title = cleanTitle;
-      changed = true;
-    }
-
-    if (typeof req.body?.favorite === 'boolean') {
-      nextSong.favorite = req.body.favorite;
-      changed = true;
-    }
-
-    if (
-      typeof req.body?.duration === 'number' &&
-      Number.isFinite(req.body.duration) &&
-      req.body.duration > 0 &&
-      req.body.duration < 86400 * 7
-    ) {
-      nextSong.duration = Math.round(req.body.duration);
-      changed = true;
-    }
-
-    if (typeof req.body?.notes === 'string') {
-      const cleanNotes = req.body.notes.trim().slice(0, 1000);
-      if (cleanNotes) {
-        nextSong.notes = cleanNotes;
-      } else {
-        delete nextSong.notes;
-      }
-      changed = true;
-    }
-
-    if (
-      typeof req.body?.order === 'number' &&
-      Number.isFinite(req.body.order) &&
-      req.body.order >= 0 &&
-      req.body.order < 100000
-    ) {
-      nextSong.order = Math.floor(req.body.order);
-      changed = true;
-    }
-
-    if (!changed) {
-      return { result: { status: 400, error: 'لا توجد بيانات صالحة للتحديث' } };
-    }
-
-    const updated = [...songs];
-    updated[idx] = nextSong;
-    return { next: updated, result: { status: 200, song: nextSong } };
-  });
-
-  if (outcome.status !== 200) {
-    res.status(outcome.status).json({ error: outcome.error });
+  const existing = await findSongById(id);
+  if (!existing) {
+    res.status(404).json({ error: 'الأغنية غير موجودة' });
     return;
   }
 
-  res.json(serializeSongFull(req, outcome.song));
-});
+  const fields: SongUpdateFields = {};
+  let changed = false;
 
-// REST API: Delete a song from songs.json and uploads/ folder
-app.delete('/api/songs/:id', async (req: Request, res: Response) => {
-  const id = req.params.id;
-  const target = await mutateSongsAtomic<SongRecord | null>((songs) => {
-    const found = songs.find((song) => song.id === id) ?? null;
-    if (!found) {
-      return { result: null };
+  if (typeof req.body?.title === 'string') {
+    const cleanTitle = sanitizeTitleInput(req.body.title);
+    if (!cleanTitle) {
+      res.status(400).json({ error: 'يرجى إدخال اسم صوتي صالح للأغنية' });
+      return;
     }
-    return {
-      next: songs.filter((song) => song.id !== id),
-      result: found,
-    };
-  });
+    fields.title = cleanTitle;
+    changed = true;
+  }
+
+  if (typeof req.body?.favorite === 'boolean') {
+    fields.favorite = req.body.favorite;
+    changed = true;
+  }
+
+  if (
+    typeof req.body?.duration === 'number' &&
+    Number.isFinite(req.body.duration) &&
+    req.body.duration > 0 &&
+    req.body.duration < 86400 * 7
+  ) {
+    fields.duration = Math.round(req.body.duration);
+    changed = true;
+  }
+
+  if (typeof req.body?.notes === 'string') {
+    const cleanNotes = req.body.notes.trim().slice(0, 1000);
+    fields.notes = cleanNotes ? cleanNotes : null;
+    changed = true;
+  }
+
+  if (
+    typeof req.body?.order === 'number' &&
+    Number.isFinite(req.body.order) &&
+    req.body.order >= 0 &&
+    req.body.order < 100000
+  ) {
+    fields.order = Math.floor(req.body.order);
+    changed = true;
+  }
+
+  if (!changed) {
+    res.status(400).json({ error: 'لا توجد بيانات صالحة للتحديث' });
+    return;
+  }
+
+  const updated = await updateSongById(id, fields);
+  if (!updated) {
+    res.status(404).json({ error: 'الأغنية غير موجودة' });
+    return;
+  }
+
+  res.json(serializeSongFull(req, updated));
+}));
+
+// REST API: Delete a song from the database and Vercel Blob storage
+app.delete('/api/songs/:id', asyncRoute(async (req: Request, res: Response) => {
+  const id = req.params.id;
+  const target = await deleteSongById(id);
 
   if (!target) {
     res.status(404).json({ error: 'الأغنية غير موجودة' });
     return;
   }
 
-  const safePath = getSafeUploadPath(target.filename);
-  if (safePath && fs.existsSync(safePath)) {
-    try {
-      await fs.promises.unlink(safePath);
-    } catch {
-      // Ignore unlink race errors
-    }
-  }
+  await deleteBlobByUrl(target.blobUrl);
 
   res.json({ deleted: true, id });
-});
+}));
 
 // REST API: Persist custom order for songs & files (reflected across UI, ESP32, and AI API)
-app.post('/api/songs/reorder', async (req: Request, res: Response) => {
+app.post('/api/songs/reorder', asyncRoute(async (req: Request, res: Response) => {
   const rawIds = req.body?.orderedIds;
   if (!Array.isArray(rawIds) || rawIds.length === 0) {
     res.status(400).json({ error: 'يرجى تمرير مصفوفة orderedIds صالحة' });
@@ -1924,35 +1792,17 @@ app.post('/api/songs/reorder', async (req: Request, res: Response) => {
     return;
   }
 
-  const updatedList = await mutateSongsAtomic<SongRecord[]>((songs) => {
-    const byId = new Map(songs.map((s) => [s.id, s]));
-    const next: SongRecord[] = [];
-    const seen = new Set<string>();
-
-    for (const id of orderedIds) {
-      const found = byId.get(id);
-      if (found && !seen.has(id)) {
-        seen.add(id);
-        next.push({ ...found, order: next.length });
-      }
-    }
-    for (const s of songs) {
-      if (!seen.has(s.id)) {
-        next.push({ ...s, order: next.length });
-      }
-    }
-    return { next, result: next };
-  });
+  const updatedList = await reorderSongs(orderedIds);
 
   res.json({
     ok: true,
     count: updatedList.length,
     songs: updatedList.map((s) => serializeSongFull(req, s)),
   });
-});
+}));
 
 // REST API: Bulk actions on multiple songs/files (delete, favorite, unfavorite)
-app.post('/api/songs/bulk', async (req: Request, res: Response) => {
+app.post('/api/songs/bulk', asyncRoute(async (req: Request, res: Response) => {
   const action = typeof req.body?.action === 'string' ? req.body.action : '';
   const rawIds = req.body?.ids;
   if (!['delete', 'favorite', 'unfavorite'].includes(action)) {
@@ -1972,21 +1822,10 @@ app.post('/api/songs/bulk', async (req: Request, res: Response) => {
   }
 
   if (action === 'delete') {
-    const removedRecords = await mutateSongsAtomic<SongRecord[]>((songs) => {
-      const removed = songs.filter((s) => idSet.has(s.id));
-      const kept = songs.filter((s) => !idSet.has(s.id)).map((s, idx) => ({ ...s, order: idx }));
-      return { next: kept, result: removed };
-    });
+    const removedRecords = await deleteSongsByIds([...idSet]);
 
     for (const rec of removedRecords) {
-      const safePath = getSafeUploadPath(rec.filename);
-      if (safePath && fs.existsSync(safePath)) {
-        try {
-          await fs.promises.unlink(safePath);
-        } catch {
-          // Ignore unlink race
-        }
-      }
+      await deleteBlobByUrl(rec.blobUrl);
     }
 
     res.json({
@@ -1999,20 +1838,10 @@ app.post('/api/songs/bulk', async (req: Request, res: Response) => {
   }
 
   const favValue = action === 'favorite';
-  const result = await mutateSongsAtomic<{ affected: number; ids: string[] }>((songs) => {
-    const touched: string[] = [];
-    const next = songs.map((s) => {
-      if (idSet.has(s.id)) {
-        touched.push(s.id);
-        return { ...s, favorite: favValue };
-      }
-      return s;
-    });
-    return { next, result: { affected: touched.length, ids: touched } };
-  });
+  const touchedIds = await setSongsFavorite([...idSet], favValue);
 
-  res.json({ ok: true, action, affected: result.affected, ids: result.ids });
-});
+  res.json({ ok: true, action, affected: touchedIds.length, ids: touchedIds });
+}));
 
 // =========================================================================
 // AI STORAGE & MEMORY VAULT API (Protected by 16-char API key)
@@ -2020,19 +1849,19 @@ app.post('/api/songs/bulk', async (req: Request, res: Response) => {
 // =========================================================================
 
 // Unified single-JSON connection config (auto-discovery for AI agents & scripts)
-app.get('/api/ai/manifest', requireEsp32ApiKey, (req: Request, res: Response) => {
-  const { apiKey } = getEsp32ApiKeyInfo();
+app.get('/api/ai/manifest', requireEsp32ApiKey, asyncRoute(async (req: Request, res: Response) => {
+  const { apiKey } = await getEsp32ApiKeyInfo();
   const manifest = buildFullApiManifest(getBaseUrl(req), apiKey);
   res.json(manifest);
-});
+}));
 
-app.get('/api/ai/files', requireEsp32ApiKey, (req: Request, res: Response) => {
+app.get('/api/ai/files', requireEsp32ApiKey, asyncRoute(async (req: Request, res: Response) => {
   const validTypes = new Set(['audio', 'video', 'image', 'document']);
   const rawType = typeof req.query.type === 'string' ? req.query.type : '';
   const typeFilter = validTypes.has(rawType) ? (rawType as MediaCategory) : null;
   const rawQ = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
 
-  let items = readSongs();
+  let items = await listSongs();
   if (typeFilter) {
     items = items.filter((s) => (s.mediaType || inferMediaType(s.filename, s.mimeType)) === typeFilter);
   }
@@ -2058,10 +1887,10 @@ app.get('/api/ai/files', requireEsp32ApiKey, (req: Request, res: Response) => {
       };
     }),
   });
-});
+}));
 
-app.get('/api/ai/files/:id', requireEsp32ApiKey, (req: Request, res: Response) => {
-  const target = readSongs().find((s) => s.id === req.params.id);
+app.get('/api/ai/files/:id', requireEsp32ApiKey, asyncRoute(async (req: Request, res: Response) => {
+  const target = await findSongById(req.params.id);
   if (!target) {
     res.status(404).json({ ok: false, error: 'الملف غير موجود' });
     return;
@@ -2076,7 +1905,7 @@ app.get('/api/ai/files/:id', requireEsp32ApiKey, (req: Request, res: Response) =
       downloadUrl: `${url}?download=1`,
     },
   });
-});
+}));
 
 // Upload any supported file, image, video, or audio via API key (accepts field name "file" or "files")
 app.post(
@@ -2086,7 +1915,7 @@ app.post(
     { name: 'file', maxCount: MAX_FILES_PER_UPLOAD },
     { name: 'files', maxCount: MAX_FILES_PER_UPLOAD },
   ]),
-  async (req: Request, res: Response) => {
+  asyncRoute(async (req: Request, res: Response) => {
     const fileMap = req.files as Record<string, Express.Multer.File[]> | undefined;
     const files = [...(fileMap?.file || []), ...(fileMap?.files || [])];
     if (files.length === 0) {
@@ -2106,30 +1935,37 @@ app.post(
     }
 
     const nowIso = new Date().toISOString();
-    const added: SongRecord[] = files.map((file, idx) => {
-      const decodedName = decodeOriginalFilename(file.originalname);
-      const ext = path.extname(file.filename).toLowerCase();
-      const customTitle = sanitizeTitleInput(parsedTitles[idx] || '') || (files.length === 1 ? singleTitle : '');
-      const title = customTitle || extractCleanTitle(decodedName);
-      const resolvedMime = MIME_BY_EXT[ext] || file.mimetype || 'application/octet-stream';
-      return {
-        id: crypto.randomUUID().slice(0, 8),
-        title,
-        originalName: decodedName,
-        filename: file.filename,
-        size: file.size,
-        mimeType: resolvedMime,
-        mediaType: inferMediaType(file.filename, resolvedMime),
-        uploadedAt: nowIso,
-        source: 'upload' as const,
-        favorite: false,
-      };
-    });
+    const added: SongRecord[] = [];
+    try {
+      for (const [idx, file] of files.entries()) {
+        const decodedName = decodeOriginalFilename(file.originalname);
+        const ext = path.extname(file.filename).toLowerCase();
+        const customTitle = sanitizeTitleInput(parsedTitles[idx] || '') || (files.length === 1 ? singleTitle : '');
+        const title = customTitle || extractCleanTitle(decodedName);
+        const resolvedMime = MIME_BY_EXT[ext] || file.mimetype || 'application/octet-stream';
+        const blobUrl = await uploadMediaToBlob(file.path, file.filename, resolvedMime);
+        added.push({
+          id: crypto.randomUUID().slice(0, 8),
+          title,
+          originalName: decodedName,
+          filename: file.filename,
+          blobUrl,
+          size: file.size,
+          mimeType: resolvedMime,
+          mediaType: inferMediaType(file.filename, resolvedMime),
+          uploadedAt: nowIso,
+          source: 'upload' as const,
+          favorite: false,
+        });
+      }
+    } catch (err) {
+      await Promise.all(files.map((file) => fs.promises.unlink(file.path).catch(() => undefined)));
+      for (const song of added) await deleteBlobByUrl(song.blobUrl);
+      throw err;
+    }
 
-    await mutateSongsAtomic((existing) => ({
-      next: [...added, ...existing],
-      result: undefined,
-    }));
+    await Promise.all(files.map((file) => fs.promises.unlink(file.path).catch(() => undefined)));
+    await insertSongs(added);
 
     const serialized = added.map((s) => {
       const url = buildAudioUrl(req, s.filename);
@@ -2146,7 +1982,7 @@ app.post(
       count: serialized.length,
       files: serialized,
     });
-  }
+  })
 );
 
 app.post('/api/ai/import-url', requireEsp32ApiKey, async (req: Request, res: Response) => {
@@ -2210,8 +2046,8 @@ app.post('/api/ai/import-url', requireEsp32ApiKey, async (req: Request, res: Res
       path.basename(safePathname) ||
       'file';
 
-    ensureStorageReady();
-    tempPath = path.resolve(UPLOADS_DIR, `.tmp-ai-${crypto.randomUUID()}.part`);
+    ensureTempUploadsDir();
+    tempPath = path.resolve(TEMP_UPLOADS_DIR, `.tmp-ai-${crypto.randomUUID()}.part`);
     const ws = fs.createWriteStream(tempPath);
     const reader = response.body.getReader();
     let downloadedBytes = 0;
@@ -2258,20 +2094,20 @@ app.post('/api/ai/import-url', requireEsp32ApiKey, async (req: Request, res: Res
     }
 
     const finalFilename = `${crypto.randomUUID()}${resolvedExt}`;
-    const finalPath = getSafeUploadPath(finalFilename);
-    if (!finalPath) throw new Error('تعذر حفظ الملف على الخادم');
-    await fs.promises.rename(tempPath, finalPath);
-    tempPath = null;
-
     const cleanOriginalName = path.extname(candidateName)
       ? candidateName
       : `${candidateName}${resolvedExt}`;
     const finalMime = MIME_BY_EXT[resolvedExt] || 'application/octet-stream';
+    const blobUrl = await uploadMediaToBlob(tempPath, finalFilename, finalMime);
+    await fs.promises.unlink(tempPath).catch(() => undefined);
+    tempPath = null;
+
     const record: SongRecord = {
       id: crypto.randomUUID().slice(0, 8),
       title: sanitizeTitleInput(rawTitle) || extractCleanTitle(cleanOriginalName),
       originalName: cleanOriginalName,
       filename: finalFilename,
+      blobUrl,
       size: downloadedBytes,
       mimeType: finalMime,
       mediaType: inferMediaType(finalFilename, finalMime),
@@ -2281,10 +2117,7 @@ app.post('/api/ai/import-url', requireEsp32ApiKey, async (req: Request, res: Res
       favorite: false,
     };
 
-    await mutateSongsAtomic((existing) => ({
-      next: [record, ...existing],
-      result: undefined,
-    }));
+    await insertSongs([record]);
 
     const url = buildAudioUrl(req, record.filename);
     res.status(201).json({
@@ -2313,37 +2146,26 @@ app.post('/api/ai/import-url', requireEsp32ApiKey, async (req: Request, res: Res
   }
 });
 
-app.delete('/api/ai/files/:id', requireEsp32ApiKey, async (req: Request, res: Response) => {
+app.delete('/api/ai/files/:id', requireEsp32ApiKey, asyncRoute(async (req: Request, res: Response) => {
   const id = req.params.id;
-  const target = await mutateSongsAtomic<SongRecord | null>((songs) => {
-    const found = songs.find((s) => s.id === id) ?? null;
-    if (!found) return { result: null };
-    return { next: songs.filter((s) => s.id !== id), result: found };
-  });
+  const target = await deleteSongById(id);
 
   if (!target) {
     res.status(404).json({ ok: false, error: 'الملف غير موجود' });
     return;
   }
 
-  const safePath = getSafeUploadPath(target.filename);
-  if (safePath && fs.existsSync(safePath)) {
-    try {
-      await fs.promises.unlink(safePath);
-    } catch {
-      // ignore
-    }
-  }
+  await deleteBlobByUrl(target.blobUrl);
   res.json({ ok: true, deleted: true, id });
-});
+}));
 
 // ---- AI Key-Value Memory Endpoints ----
 const MAX_MEMORY_KEY_LENGTH = 120;
 const MAX_MEMORY_VALUE_LENGTH = 100_000;
 
-app.get('/api/ai/memory', requireEsp32ApiKey, (req: Request, res: Response) => {
+app.get('/api/ai/memory', requireEsp32ApiKey, asyncRoute(async (req: Request, res: Response) => {
   const rawQ = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
-  let entries = readAiMemory();
+  let entries = await listAiMemory();
   if (rawQ) {
     entries = entries.filter(
       (e) =>
@@ -2357,19 +2179,19 @@ app.get('/api/ai/memory', requireEsp32ApiKey, (req: Request, res: Response) => {
     count: entries.length,
     memory: entries,
   });
-});
+}));
 
-app.get('/api/ai/memory/:key', requireEsp32ApiKey, (req: Request, res: Response) => {
+app.get('/api/ai/memory/:key', requireEsp32ApiKey, asyncRoute(async (req: Request, res: Response) => {
   const key = req.params.key.trim();
-  const found = readAiMemory().find((e) => e.key === key);
+  const found = await findAiMemoryByKey(key);
   if (!found) {
     res.status(404).json({ ok: false, error: 'السجل غير موجود في ذاكرة الذكاء الاصطناعي' });
     return;
   }
   res.json({ ok: true, entry: found });
-});
+}));
 
-app.post('/api/ai/memory', requireEsp32ApiKey, async (req: Request, res: Response) => {
+app.post('/api/ai/memory', requireEsp32ApiKey, asyncRoute(async (req: Request, res: Response) => {
   const key = typeof req.body?.key === 'string' ? req.body.key.trim() : '';
   const rawValue = req.body?.value;
   const value =
@@ -2402,28 +2224,21 @@ app.post('/api/ai/memory', requireEsp32ApiKey, async (req: Request, res: Respons
     updatedAt: new Date().toISOString(),
   };
 
-  await mutateAiMemoryAtomic((entries) => {
-    const filtered = entries.filter((e) => e.key !== key);
-    return { next: [entry, ...filtered], result: undefined };
-  });
+  await upsertAiMemory(entry);
 
   res.status(201).json({ ok: true, entry });
-});
+}));
 
-app.delete('/api/ai/memory/:key', requireEsp32ApiKey, async (req: Request, res: Response) => {
+app.delete('/api/ai/memory/:key', requireEsp32ApiKey, asyncRoute(async (req: Request, res: Response) => {
   const key = req.params.key.trim();
-  const removed = await mutateAiMemoryAtomic<boolean>((entries) => {
-    const exists = entries.some((e) => e.key === key);
-    if (!exists) return { result: false };
-    return { next: entries.filter((e) => e.key !== key), result: true };
-  });
+  const removed = await deleteAiMemoryByKey(key);
 
   if (!removed) {
     res.status(404).json({ ok: false, error: 'السجل غير موجود في ذاكرة الذكاء الاصطناعي' });
     return;
   }
   res.json({ ok: true, deleted: true, key });
-});
+}));
 
 // Error handler for Multer & API errors
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {

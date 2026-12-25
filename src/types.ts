@@ -49,3 +49,19 @@ export interface PendingUploadItem {
   file: File;
   title: string;
 }
+
+export interface CloudStats {
+  storage: {
+    provider: string;
+    configured: boolean;
+    filesCount: number;
+    totalBytes: number;
+  };
+  database: {
+    provider: string;
+    connected: boolean;
+    songsCount: number;
+    memoryCount: number;
+  };
+  checkedAt: string;
+}

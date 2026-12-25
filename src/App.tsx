@@ -19,15 +19,7 @@ import { MusicControlDeck } from './components/MusicControlDeck';
 import { SongsLibrary } from './components/SongsLibrary';
 import { UrlImporter } from './components/UrlImporter';
 import { UnifiedJsonCard } from './components/UnifiedJsonCard';
-import { useFirebase } from './contexts/FirebaseContext';
-import { isQuotaExceededError } from './lib/firebase';
-import {
-  isAppOwnerUser,
-  loadPublicCatalog,
-  syncAllToPublicCatalog,
-  syncPublicSongToFirestore,
-} from './lib/firestoreSync';
-import type { AiMemoryEntry } from './types';
+import type { CloudStats } from './types';
 
 const ApiEndpointsPanel = lazy(() =>
   import('./components/ApiEndpointsPanel').then((m) => ({ default: m.ApiEndpointsPanel }))
@@ -73,7 +65,7 @@ const NAV_ITEMS: { id: WorkspaceTab; label: string; icon: typeof LayoutDashboard
   { id: 'library', label: 'المكتبة الكاملة', icon: ListMusic },
   { id: 'import', label: 'تحميل من رابط', icon: Link2 },
   { id: 'upload', label: 'رفع ملفات', icon: Upload },
-  { id: 'storage', label: 'السحابة (Firebase)', icon: Cloud },
+  { id: 'storage', label: 'التخزين السحابي', icon: Cloud },
   { id: 'esp32', label: 'ربط ESP32', icon: Cpu },
   { id: 'ai-code', label: 'عرض بالرمز', icon: Sparkles },
 ];
@@ -85,12 +77,8 @@ function readInitialSharedCode(): string {
 }
 
 export default function App() {
-  const { user: firebaseUser, authReady: firebaseAuthReady, connected: firebaseConnected } = useFirebase();
-  const [cloudSongsCount, setCloudSongsCount] = useState<number | null>(null);
-  const [cloudMemoryCount, setCloudMemoryCount] = useState<number | null>(null);
-  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string | null>(null);
-  const [syncingCloud, setSyncingCloud] = useState(false);
-  const [loadingCloud, setLoadingCloud] = useState(false);
+  const [cloudStats, setCloudStats] = useState<CloudStats | null>(null);
+  const [loadingCloudStats, setLoadingCloudStats] = useState(false);
 
   const [sharedCode, setSharedCode] = useState<string>(() => readInitialSharedCode());
   const [isStandaloneAiView, setIsStandaloneAiView] = useState<boolean>(
@@ -207,124 +195,28 @@ export default function App() {
     };
   }, [fetchSongs]);
 
-  const loadCloudCounts = useCallback(async () => {
+  const refreshCloudStats = useCallback(async () => {
+    setLoadingCloudStats(true);
     try {
-      const snap = await loadPublicCatalog();
-      setCloudSongsCount(snap.songCount);
-      setCloudMemoryCount(snap.memoryCount);
-      if (snap.songs.length > 0) {
-        setSongs((prev) => {
-          const byId = new Map<string, SongFull>();
-          for (const item of prev) byId.set(item.id, item);
-          for (const item of snap.songs) {
-            if (!byId.has(item.id)) byId.set(item.id, item);
-          }
-          const merged = Array.from(byId.values());
-          setTotalSize(merged.reduce((acc, s) => acc + (s.size || 0), 0));
-          return merged;
+      const res = await fetch('/api/cloud/stats', { cache: 'no-store' });
+      const data = (await res.json()) as { ok?: boolean } & Partial<CloudStats>;
+      if (res.ok && data.ok && data.storage && data.database) {
+        setCloudStats({
+          storage: data.storage,
+          database: data.database,
+          checkedAt: data.checkedAt || new Date().toISOString(),
         });
       }
     } catch {
-      // Errors are surfaced via handleFirestoreError logs when triggered interactively
+      // The stats panel keeps the last known status and offers a manual refresh
+    } finally {
+      setLoadingCloudStats(false);
     }
   }, []);
 
   useEffect(() => {
-    if (!firebaseAuthReady) return;
-    void loadCloudCounts();
-  }, [firebaseAuthReady, loadCloudCounts]);
-
-  const handleManualCloudSync = useCallback(async () => {
-    if (syncingCloud) return;
-    if (!firebaseUser) {
-      setActiveTab('storage');
-      notify('سجّل الدخول بحساب المالك لنشر المكتبة للجميع', 'error');
-      return;
-    }
-    if (!isAppOwnerUser(firebaseUser)) {
-      setActiveTab('storage');
-      notify('النشر والتعديل متاح لحساب المالك فقط. يمكنك تصفح المكتبة العامة بحرية.', 'error');
-      return;
-    }
-    setSyncingCloud(true);
-    try {
-      let memoryEntries: AiMemoryEntry[] = [];
-      if (apiKey) {
-        const memRes = await fetch('/api/ai/memory', {
-          headers: { 'X-API-Key': apiKey },
-        }).catch(() => null);
-        if (memRes && memRes.ok) {
-          const memData = (await memRes.json()) as { memory?: AiMemoryEntry[] };
-          if (Array.isArray(memData.memory)) memoryEntries = memData.memory;
-        }
-      }
-      const result = await syncAllToPublicCatalog(firebaseUser, songs, memoryEntries);
-      setCloudSongsCount(result.syncedSongs);
-      setCloudMemoryCount(result.syncedMemory);
-      setLastCloudSyncAt(new Date().toISOString());
-      notify(
-        `تم نشر ${result.syncedSongs} سجل و${result.syncedMemory} عنصر ذاكرة في المكتبة العامة لجميع الزوار`
-      );
-    } catch (err) {
-      if (isQuotaExceededError(err)) {
-        notify('تم تجاوز الحصة اليومية المجانية لـ Firestore. تتجدد تلقائياً غداً.', 'error');
-      } else {
-        notify('تعذر نشر المكتبة على Firebase Firestore حالياً', 'error');
-      }
-    } finally {
-      setSyncingCloud(false);
-    }
-  }, [syncingCloud, firebaseUser, apiKey, songs, notify]);
-
-  const handlePullFromCloud = useCallback(async () => {
-    if (loadingCloud) return;
-    setLoadingCloud(true);
-    try {
-      const snap = await loadPublicCatalog();
-      setCloudSongsCount(snap.songCount);
-      setCloudMemoryCount(snap.memoryCount);
-      if (snap.songs.length > 0) {
-        setSongs((prev) => {
-          const byId = new Map<string, SongFull>();
-          for (const item of prev) byId.set(item.id, item);
-          for (const item of snap.songs) {
-            if (!byId.has(item.id)) byId.set(item.id, item);
-          }
-          const merged = Array.from(byId.values());
-          setTotalSize(merged.reduce((acc, s) => acc + (s.size || 0), 0));
-          return merged;
-        });
-      }
-      if (snap.memory.length > 0 && apiKey) {
-        await Promise.all(
-          snap.memory.map((entry) =>
-            fetch('/api/ai/memory', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                'X-API-Key': apiKey,
-              },
-              body: JSON.stringify({
-                key: entry.key,
-                value: entry.value,
-                tags: entry.tags || [],
-              }),
-            }).catch(() => null)
-          )
-        );
-      }
-      setLastCloudSyncAt(new Date().toISOString());
-      notify(`تم تحديث ${snap.songCount} سجل و${snap.memoryCount} عنصر ذاكرة من المكتبة العامة`);
-    } catch (err) {
-      if (isQuotaExceededError(err)) {
-        notify('تم تجاوز الحصة اليومية المجانية لـ Firestore. تتجدد تلقائياً غداً.', 'error');
-      } else {
-        notify('تعذر جلب المكتبة العامة من Firebase Firestore حالياً', 'error');
-      }
-    } finally {
-      setLoadingCloud(false);
-    }
-  }, [loadingCloud, apiKey, notify]);
+    void refreshCloudStats();
+  }, [refreshCloudStats]);
 
   // Keep <video> volume, muted, and playbackRate synced
   useEffect(() => {
@@ -707,15 +599,9 @@ export default function App() {
       setSongs((prev) => [...added, ...prev]);
       setQueue((prev) => [...added, ...prev]);
       setTotalSize((prev) => prev + added.reduce((sum, item) => sum + item.size, 0));
-      if (isAppOwnerUser(firebaseUser) && firebaseUser) {
-        void Promise.all(
-          added.map((song) => syncPublicSongToFirestore(firebaseUser, song).catch(() => {}))
-        ).then(() => {
-          void loadCloudCounts();
-        });
-      }
+      void refreshCloudStats();
     },
-    [firebaseUser, loadCloudCounts]
+    [refreshCloudStats]
   );
 
   const handleToggleFavorite = useCallback(
@@ -1183,40 +1069,28 @@ export default function App() {
                 <div className="flex items-center gap-2 text-[#E2E8F0]">
                   <Cloud
                     className={`h-3.5 w-3.5 shrink-0 ${
-                      firebaseConnected !== false ? 'text-[#2DD4BF]' : 'text-[#94A3B8]'
+                      cloudStats ? 'text-[#2DD4BF]' : 'text-[#94A3B8]'
                     }`}
                     aria-hidden="true"
                   />
                   <span className="truncate font-medium">
-                    {firebaseConnected === false
-                      ? 'Firebase غير متصل'
-                      : isAppOwnerUser(firebaseUser)
-                        ? 'وضع المالك (Firebase)'
-                        : 'المكتبة العامة متصلة'}
+                    {cloudStats
+                      ? `تخزين سحابي دائم (${cloudStats.storage.filesCount} ملف)`
+                      : 'التخزين السحابي الدائم'}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={syncingCloud || loadingCloud}
-                    onClick={() =>
-                      void (isAppOwnerUser(firebaseUser) ? handleManualCloudSync() : handlePullFromCloud())
-                    }
+                    disabled={loadingCloudStats}
+                    onClick={() => void refreshCloudStats()}
                     className="inline-flex min-h-[34px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#14B8A6]/15 px-2.5 text-[11px] font-medium text-[#2DD4BF] hover:bg-[#14B8A6]/25 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     <RefreshCw
-                      className={`h-3 w-3 ${syncingCloud || loadingCloud ? 'animate-spin' : ''}`}
+                      className={`h-3 w-3 ${loadingCloudStats ? 'animate-spin' : ''}`}
                       aria-hidden="true"
                     />
-                    <span>
-                      {syncingCloud
-                        ? 'نشر...'
-                        : loadingCloud
-                          ? 'تحديث...'
-                          : isAppOwnerUser(firebaseUser)
-                            ? 'نشر للجميع'
-                            : 'تحديث القائمة'}
-                    </span>
+                    <span>{loadingCloudStats ? 'تحديث...' : 'تحديث الحالة'}</span>
                   </button>
                 </div>
               </div>
@@ -1245,7 +1119,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setActiveTab('storage')}
-                  aria-label="إعدادات قاعدة بيانات Firebase"
+                  aria-label="حالة التخزين السحابي الدائم"
                   className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#273244] bg-[#0E131B] px-3 text-xs font-medium text-[#2DD4BF] transition-colors hover:border-[#2DD4BF]/60 whitespace-nowrap shrink-0 lg:hidden cursor-pointer"
                 >
                   <Cloud className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1472,14 +1346,9 @@ export default function App() {
               <Suspense fallback={viewFallback}>
                 <CloudStoragePanel
                   localSongsCount={songs.length}
-                  cloudSongsCount={cloudSongsCount}
-                  cloudMemoryCount={cloudMemoryCount}
-                  lastSyncAt={lastCloudSyncAt}
-                  syncing={syncingCloud}
-                  loadingCloud={loadingCloud}
-                  onSyncNow={handleManualCloudSync}
-                  onPullFromCloud={handlePullFromCloud}
-                  onNotify={notify}
+                  stats={cloudStats}
+                  loading={loadingCloudStats}
+                  onRefresh={refreshCloudStats}
                 />
               </Suspense>
             )}

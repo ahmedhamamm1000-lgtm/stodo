@@ -21,7 +21,12 @@ import { UrlImporter } from './components/UrlImporter';
 import { UnifiedJsonCard } from './components/UnifiedJsonCard';
 import { useFirebase } from './contexts/FirebaseContext';
 import { isQuotaExceededError } from './lib/firebase';
-import { loadCloudLibrary, syncAllLocalToFirestore, syncSongToFirestore } from './lib/firestoreSync';
+import {
+  isAppOwnerUser,
+  loadPublicCatalog,
+  syncAllToPublicCatalog,
+  syncPublicSongToFirestore,
+} from './lib/firestoreSync';
 import type { AiMemoryEntry } from './types';
 
 const ApiEndpointsPanel = lazy(() =>
@@ -202,11 +207,23 @@ export default function App() {
     };
   }, [fetchSongs]);
 
-  const loadCloudCounts = useCallback(async (uid: string) => {
+  const loadCloudCounts = useCallback(async () => {
     try {
-      const snap = await loadCloudLibrary(uid);
+      const snap = await loadPublicCatalog();
       setCloudSongsCount(snap.songCount);
       setCloudMemoryCount(snap.memoryCount);
+      if (snap.songs.length > 0) {
+        setSongs((prev) => {
+          const byId = new Map<string, SongFull>();
+          for (const item of prev) byId.set(item.id, item);
+          for (const item of snap.songs) {
+            if (!byId.has(item.id)) byId.set(item.id, item);
+          }
+          const merged = Array.from(byId.values());
+          setTotalSize(merged.reduce((acc, s) => acc + (s.size || 0), 0));
+          return merged;
+        });
+      }
     } catch {
       // Errors are surfaced via handleFirestoreError logs when triggered interactively
     }
@@ -214,19 +231,19 @@ export default function App() {
 
   useEffect(() => {
     if (!firebaseAuthReady) return;
-    if (!firebaseUser) {
-      setCloudSongsCount(null);
-      setCloudMemoryCount(null);
-      return;
-    }
-    void loadCloudCounts(firebaseUser.uid);
-  }, [firebaseAuthReady, firebaseUser, loadCloudCounts]);
+    void loadCloudCounts();
+  }, [firebaseAuthReady, loadCloudCounts]);
 
   const handleManualCloudSync = useCallback(async () => {
     if (syncingCloud) return;
     if (!firebaseUser) {
       setActiveTab('storage');
-      notify('سجّل الدخول بحساب Google أولاً لتفعيل المزامنة السحابية', 'error');
+      notify('سجّل الدخول بحساب المالك لنشر المكتبة للجميع', 'error');
+      return;
+    }
+    if (!isAppOwnerUser(firebaseUser)) {
+      setActiveTab('storage');
+      notify('النشر والتعديل متاح لحساب المالك فقط. يمكنك تصفح المكتبة العامة بحرية.', 'error');
       return;
     }
     setSyncingCloud(true);
@@ -241,18 +258,18 @@ export default function App() {
           if (Array.isArray(memData.memory)) memoryEntries = memData.memory;
         }
       }
-      const result = await syncAllLocalToFirestore(firebaseUser, songs, memoryEntries);
+      const result = await syncAllToPublicCatalog(firebaseUser, songs, memoryEntries);
       setCloudSongsCount(result.syncedSongs);
       setCloudMemoryCount(result.syncedMemory);
       setLastCloudSyncAt(new Date().toISOString());
       notify(
-        `تمت مزامنة ${result.syncedSongs} ملف و${result.syncedMemory} عنصر ذاكرة مع Firebase Firestore`
+        `تم نشر ${result.syncedSongs} سجل و${result.syncedMemory} عنصر ذاكرة في المكتبة العامة لجميع الزوار`
       );
     } catch (err) {
       if (isQuotaExceededError(err)) {
         notify('تم تجاوز الحصة اليومية المجانية لـ Firestore. تتجدد تلقائياً غداً.', 'error');
       } else {
-        notify('تعذرت المزامنة مع Firebase Firestore حالياً', 'error');
+        notify('تعذر نشر المكتبة على Firebase Firestore حالياً', 'error');
       }
     } finally {
       setSyncingCloud(false);
@@ -261,14 +278,9 @@ export default function App() {
 
   const handlePullFromCloud = useCallback(async () => {
     if (loadingCloud) return;
-    if (!firebaseUser) {
-      setActiveTab('storage');
-      notify('سجّل الدخول بحساب Google أولاً', 'error');
-      return;
-    }
     setLoadingCloud(true);
     try {
-      const snap = await loadCloudLibrary(firebaseUser.uid);
+      const snap = await loadPublicCatalog();
       setCloudSongsCount(snap.songCount);
       setCloudMemoryCount(snap.memoryCount);
       if (snap.songs.length > 0) {
@@ -302,17 +314,17 @@ export default function App() {
         );
       }
       setLastCloudSyncAt(new Date().toISOString());
-      notify(`تمت استعادة ${snap.songCount} سجل و${snap.memoryCount} عنصر ذاكرة من السحابة`);
+      notify(`تم تحديث ${snap.songCount} سجل و${snap.memoryCount} عنصر ذاكرة من المكتبة العامة`);
     } catch (err) {
       if (isQuotaExceededError(err)) {
         notify('تم تجاوز الحصة اليومية المجانية لـ Firestore. تتجدد تلقائياً غداً.', 'error');
       } else {
-        notify('تعذرت استعادة البيانات من Firebase Firestore حالياً', 'error');
+        notify('تعذر جلب المكتبة العامة من Firebase Firestore حالياً', 'error');
       }
     } finally {
       setLoadingCloud(false);
     }
-  }, [loadingCloud, firebaseUser, apiKey, notify]);
+  }, [loadingCloud, apiKey, notify]);
 
   // Keep <video> volume, muted, and playbackRate synced
   useEffect(() => {
@@ -695,11 +707,11 @@ export default function App() {
       setSongs((prev) => [...added, ...prev]);
       setQueue((prev) => [...added, ...prev]);
       setTotalSize((prev) => prev + added.reduce((sum, item) => sum + item.size, 0));
-      if (firebaseUser) {
+      if (isAppOwnerUser(firebaseUser) && firebaseUser) {
         void Promise.all(
-          added.map((song) => syncSongToFirestore(firebaseUser, song).catch(() => {}))
+          added.map((song) => syncPublicSongToFirestore(firebaseUser, song).catch(() => {}))
         ).then(() => {
-          void loadCloudCounts(firebaseUser.uid);
+          void loadCloudCounts();
         });
       }
     },
@@ -1171,26 +1183,40 @@ export default function App() {
                 <div className="flex items-center gap-2 text-[#E2E8F0]">
                   <Cloud
                     className={`h-3.5 w-3.5 shrink-0 ${
-                      firebaseUser && firebaseConnected !== false ? 'text-[#2DD4BF]' : 'text-[#94A3B8]'
+                      firebaseConnected !== false ? 'text-[#2DD4BF]' : 'text-[#94A3B8]'
                     }`}
                     aria-hidden="true"
                   />
                   <span className="truncate font-medium">
-                    {firebaseUser ? 'Firebase متصل' : 'ربط Firebase'}
+                    {firebaseConnected === false
+                      ? 'Firebase غير متصل'
+                      : isAppOwnerUser(firebaseUser)
+                        ? 'وضع المالك (Firebase)'
+                        : 'المكتبة العامة متصلة'}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
-                    disabled={syncingCloud}
-                    onClick={() => void handleManualCloudSync()}
+                    disabled={syncingCloud || loadingCloud}
+                    onClick={() =>
+                      void (isAppOwnerUser(firebaseUser) ? handleManualCloudSync() : handlePullFromCloud())
+                    }
                     className="inline-flex min-h-[34px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-[#14B8A6]/15 px-2.5 text-[11px] font-medium text-[#2DD4BF] hover:bg-[#14B8A6]/25 disabled:opacity-50 whitespace-nowrap cursor-pointer"
                   >
                     <RefreshCw
-                      className={`h-3 w-3 ${syncingCloud ? 'animate-spin' : ''}`}
+                      className={`h-3 w-3 ${syncingCloud || loadingCloud ? 'animate-spin' : ''}`}
                       aria-hidden="true"
                     />
-                    <span>{syncingCloud ? 'مزامنة...' : firebaseUser ? 'مزامنة' : 'تسجيل الدخول'}</span>
+                    <span>
+                      {syncingCloud
+                        ? 'نشر...'
+                        : loadingCloud
+                          ? 'تحديث...'
+                          : isAppOwnerUser(firebaseUser)
+                            ? 'نشر للجميع'
+                            : 'تحديث القائمة'}
+                    </span>
                   </button>
                 </div>
               </div>

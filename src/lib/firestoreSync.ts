@@ -42,36 +42,88 @@ function sanitizeDocId(raw: string, prefix: string): string {
   return `${prefix}_${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
 }
 
-export async function ensureUserProfileDoc(user: User): Promise<void> {
-  const path = `users/${user.uid}`;
-  const ref = doc(db, 'users', user.uid);
-  const displayName = clampString((user.displayName || user.email?.split('@')[0] || 'User').trim(), 100) || 'User';
-  const photoURL = user.photoURL ? clampString(user.photoURL, 500) : undefined;
+const inFlightProfileEnsures = new Map<string, Promise<void>>();
 
-  try {
-    const snap = await getDoc(ref);
+export async function ensureUserProfileDoc(user: User): Promise<void> {
+  const existingPromise = inFlightProfileEnsures.get(user.uid);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const run = (async () => {
+    const path = `users/${user.uid}`;
+    const ref = doc(db, 'users', user.uid);
+    const displayName =
+      clampString((user.displayName || user.email?.split('@')[0] || 'User').trim(), 100) || 'User';
+    const photoURL = user.photoURL ? clampString(user.photoURL, 500) : undefined;
+
+    let snap;
+    try {
+      snap = await getDoc(ref);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, path);
+    }
+
     if (!snap.exists()) {
-      await setDoc(ref, {
-        ownerId: user.uid,
-        displayName,
-        ...(photoURL ? { photoURL } : {}),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await setDoc(ref, {
+          ownerId: user.uid,
+          displayName,
+          ...(photoURL ? { photoURL } : {}),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.CREATE, path);
+      }
       return;
     }
-    const existing = snap.data() as { displayName?: string; photoURL?: string };
+
+    const existing = snap.data() as Record<string, unknown>;
+    const hasValidCreatedAt =
+      typeof existing.createdAt === 'object' &&
+      existing.createdAt !== null &&
+      typeof (existing.createdAt as { toDate?: unknown }).toDate === 'function';
+    const allowedKeys = new Set(['ownerId', 'displayName', 'photoURL', 'createdAt', 'updatedAt']);
+    const hasLegacyKeys = Object.keys(existing).some((k) => !allowedKeys.has(k));
+    const isLegacyShape =
+      existing.ownerId !== user.uid || !hasValidCreatedAt || hasLegacyKeys;
+
+    if (isLegacyShape) {
+      try {
+        await setDoc(ref, {
+          ownerId: user.uid,
+          displayName,
+          ...(photoURL ? { photoURL } : {}),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, path);
+      }
+      return;
+    }
+
     const nameChanged = existing.displayName !== displayName;
     const photoChanged = Boolean(photoURL) && existing.photoURL !== photoURL;
     if (nameChanged || photoChanged) {
-      await updateDoc(ref, {
-        displayName,
-        ...(photoURL ? { photoURL } : {}),
-        updatedAt: serverTimestamp(),
-      });
+      try {
+        await updateDoc(ref, {
+          displayName,
+          ...(photoURL ? { photoURL } : {}),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (error) {
+        handleFirestoreError(error, OperationType.UPDATE, path);
+      }
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+  })();
+
+  inFlightProfileEnsures.set(user.uid, run);
+  try {
+    await run;
+  } finally {
+    inFlightProfileEnsures.delete(user.uid);
   }
 }
 
@@ -382,6 +434,258 @@ export async function syncAllLocalToFirestore(
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}/meta/workspace`);
+  }
+
+  return {
+    syncedSongs: songs.slice(0, 200).length,
+    syncedMemory: memoryEntries.slice(0, 200).length,
+  };
+}
+
+// =========================================================================
+// Shared Public Catalog (read-only for all visitors; write-only for owner)
+// =========================================================================
+export const APP_OWNER_EMAIL = 'ahmedhamamm1002@gmail.com';
+
+export function isAppOwnerUser(user: User | null): boolean {
+  return Boolean(
+    user &&
+      user.emailVerified &&
+      user.email &&
+      user.email.toLowerCase() === APP_OWNER_EMAIL.toLowerCase()
+  );
+}
+
+function buildPublicSongPayload(songId: string, song: SongFull, isUpdate: boolean): Record<string, unknown> {
+  const base: Record<string, unknown> = {
+    id: songId,
+    visibility: 'public',
+    title: clampString((song.title || song.originalName || 'file').trim(), 200) || 'file',
+    originalName: clampString((song.originalName || song.title || 'file').trim(), 260) || 'file',
+    url: clampString((song.url || `/uploads/${songId}`).trim(), 1000),
+    size: Math.max(0, Math.min(262144000, Number.isFinite(song.size) ? Math.round(song.size) : 0)),
+    mimeType: clampString((song.mimeType || 'application/octet-stream').trim(), 120),
+    mediaType: normalizeMediaType(song.mediaType),
+    uploadedAt: clampString(song.uploadedAt || new Date().toISOString(), 64),
+    updatedAt: serverTimestamp(),
+  };
+  if (!isUpdate) {
+    base.createdAt = serverTimestamp();
+  }
+  if (song.source === 'upload' || song.source === 'url') {
+    base.source = song.source;
+  }
+  if (typeof song.sourceUrl === 'string' && song.sourceUrl.trim()) {
+    base.sourceUrl = clampString(song.sourceUrl.trim(), 1000);
+  }
+  if (typeof song.favorite === 'boolean') {
+    base.favorite = song.favorite;
+  }
+  if (typeof song.duration === 'number' && Number.isFinite(song.duration) && song.duration >= 0) {
+    base.duration = Math.min(86400, song.duration);
+  }
+  if (typeof song.notes === 'string' && song.notes.trim()) {
+    base.notes = clampString(song.notes.trim(), 1000);
+  }
+  if (typeof song.order === 'number' && Number.isFinite(song.order) && song.order >= 0) {
+    base.order = Math.min(1000000, Math.round(song.order));
+  }
+  return base;
+}
+
+export async function loadPublicCatalog(): Promise<CloudLibrarySnapshot> {
+  const songsPath = 'publicSongs';
+  const memoryPath = 'publicMemory';
+  let songs: SongFull[] = [];
+  let memory: AiMemoryEntry[] = [];
+
+  try {
+    const q = query(
+      collection(db, songsPath),
+      where('visibility', '==', 'public'),
+      limit(200)
+    );
+    const snap = await getDocs(q);
+    songs = snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: String(data.id || d.id),
+        title: String(data.title || ''),
+        originalName: String(data.originalName || ''),
+        url: String(data.url || ''),
+        size: typeof data.size === 'number' ? data.size : 0,
+        mimeType: String(data.mimeType || 'application/octet-stream'),
+        mediaType: normalizeMediaType(data.mediaType),
+        uploadedAt: String(data.uploadedAt || new Date().toISOString()),
+        ...(data.source === 'upload' || data.source === 'url' ? { source: data.source } : {}),
+        ...(typeof data.sourceUrl === 'string' ? { sourceUrl: data.sourceUrl } : {}),
+        ...(typeof data.favorite === 'boolean' ? { favorite: data.favorite } : {}),
+        ...(typeof data.duration === 'number' ? { duration: data.duration } : {}),
+        ...(typeof data.notes === 'string' ? { notes: data.notes } : {}),
+        ...(typeof data.order === 'number' ? { order: data.order } : {}),
+      };
+    });
+    songs.sort((a, b) => (a.order ?? 999999) - (b.order ?? 999999));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, songsPath);
+  }
+
+  try {
+    const q = query(
+      collection(db, memoryPath),
+      where('visibility', '==', 'public'),
+      limit(200)
+    );
+    const snap = await getDocs(q);
+    memory = snap.docs.map((d) => {
+      const data = d.data();
+      const rawUpdated = data.updatedAt;
+      const updatedIso =
+        rawUpdated && typeof rawUpdated.toDate === 'function'
+          ? (rawUpdated.toDate() as Date).toISOString()
+          : new Date().toISOString();
+      return {
+        key: String(data.key || d.id),
+        value: String(data.value || ''),
+        tags: Array.isArray(data.tags)
+          ? data.tags.filter((t): t is string => typeof t === 'string').slice(0, 10)
+          : [],
+        updatedAt: updatedIso,
+      };
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, memoryPath);
+  }
+
+  return {
+    songs,
+    memory,
+    songCount: songs.length,
+    memoryCount: memory.length,
+  };
+}
+
+export async function syncPublicSongToFirestore(user: User, song: SongFull): Promise<void> {
+  if (!isAppOwnerUser(user)) return;
+  const songId = sanitizeDocId(song.id, 'song');
+  const path = `publicSongs/${songId}`;
+  const ref = doc(db, 'publicSongs', songId);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, buildPublicSongPayload(songId, song, false));
+    } else {
+      const payload = buildPublicSongPayload(songId, song, true);
+      delete payload.id;
+      delete payload.visibility;
+      await updateDoc(ref, payload);
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deletePublicSongFromFirestore(user: User, songIdRaw: string): Promise<void> {
+  if (!isAppOwnerUser(user)) return;
+  const songId = sanitizeDocId(songIdRaw, 'song');
+  const path = `publicSongs/${songId}`;
+  try {
+    await deleteDoc(doc(db, 'publicSongs', songId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function syncAllToPublicCatalog(
+  user: User,
+  songs: SongFull[],
+  memoryEntries: AiMemoryEntry[]
+): Promise<{ syncedSongs: number; syncedMemory: number }> {
+  if (!isAppOwnerUser(user)) {
+    throw new Error('النشر للمكتبة العامة متاح لحساب المالك فقط');
+  }
+  const existingSnap = await loadPublicCatalog();
+  const existingSongIds = new Set(existingSnap.songs.map((s) => sanitizeDocId(s.id, 'song')));
+  const existingMemIds = new Set(existingSnap.memory.map((m) => sanitizeDocId(m.key, 'mem')));
+
+  const operations: Array<{ kind: 'set' | 'update'; path: string; ref: ReturnType<typeof doc>; data: Record<string, unknown> }> = [];
+
+  for (const song of songs.slice(0, 200)) {
+    const songId = sanitizeDocId(song.id, 'song');
+    const ref = doc(db, 'publicSongs', songId);
+    if (!existingSongIds.has(songId)) {
+      operations.push({
+        kind: 'set',
+        path: `publicSongs/${songId}`,
+        ref,
+        data: buildPublicSongPayload(songId, song, false),
+      });
+    } else {
+      const payload = buildPublicSongPayload(songId, song, true);
+      delete payload.id;
+      delete payload.visibility;
+      operations.push({
+        kind: 'update',
+        path: `publicSongs/${songId}`,
+        ref,
+        data: payload,
+      });
+    }
+  }
+
+  for (const entry of memoryEntries.slice(0, 200)) {
+    const key = clampString(entry.key.trim(), 120);
+    const value = clampString(entry.value, 4000);
+    if (!key || !value) continue;
+    const memId = sanitizeDocId(key, 'mem');
+    const ref = doc(db, 'publicMemory', memId);
+    const tags = Array.isArray(entry.tags)
+      ? entry.tags
+          .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+          .map((t) => clampString(t.trim(), 40))
+          .slice(0, 10)
+      : [];
+    if (!existingMemIds.has(memId)) {
+      operations.push({
+        kind: 'set',
+        path: `publicMemory/${memId}`,
+        ref,
+        data: {
+          visibility: 'public',
+          key,
+          value,
+          tags,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        },
+      });
+    } else {
+      operations.push({
+        kind: 'update',
+        path: `publicMemory/${memId}`,
+        ref,
+        data: {
+          value,
+          tags,
+          updatedAt: serverTimestamp(),
+        },
+      });
+    }
+  }
+
+  const CHUNK_SIZE = 400;
+  for (let i = 0; i < operations.length; i += CHUNK_SIZE) {
+    const chunk = operations.slice(i, i + CHUNK_SIZE);
+    const batch = writeBatch(db);
+    for (const op of chunk) {
+      if (op.kind === 'set') batch.set(op.ref, op.data);
+      else batch.update(op.ref, op.data);
+    }
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, chunk[0]?.path || 'publicSongs');
+    }
   }
 
   return {

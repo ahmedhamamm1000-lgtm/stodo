@@ -32,6 +32,10 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isAppOwner() {
+      return isVerifiedUser() && request.auth.token.email == 'ahmedhamamm1002@gmail.com';
+    }
+
     function parentUserExists(userId) {
       return exists(/databases/$(database)/documents/users/$(userId));
     }
@@ -113,6 +117,46 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidPublicSong(data, songId) {
+      return data.keys().hasAll([
+          'id', 'visibility', 'title', 'originalName', 'url', 'size',
+          'mimeType', 'mediaType', 'uploadedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'visibility', 'title', 'originalName', 'url', 'size',
+          'mimeType', 'mediaType', 'uploadedAt', 'source', 'sourceUrl',
+          'favorite', 'duration', 'notes', 'order', 'createdAt', 'updatedAt'
+        ]) &&
+        data.id is string && data.id == songId && isValidId(data.id) &&
+        data.visibility is string && data.visibility == 'public' &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.originalName is string && data.originalName.size() >= 1 && data.originalName.size() <= 260 &&
+        data.url is string && data.url.size() >= 1 && data.url.size() <= 1000 &&
+        data.size is number && data.size >= 0 && data.size <= 262144000 &&
+        data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120 &&
+        data.mediaType is string && data.mediaType in ['audio', 'video', 'image', 'document'] &&
+        data.uploadedAt is string && data.uploadedAt.size() >= 1 && data.uploadedAt.size() <= 64 &&
+        (!('source' in data) || (data.source is string && data.source in ['upload', 'url'])) &&
+        isOptionalBoundedString(data, 'sourceUrl', 1000) &&
+        (!('favorite' in data) || data.favorite is bool) &&
+        isOptionalNumberInRange(data, 'duration', 0, 86400) &&
+        isOptionalBoundedString(data, 'notes', 1000) &&
+        isOptionalNumberInRange(data, 'order', 0, 1000000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPublicMemory(data) {
+      return data.keys().hasAll(['visibility', 'key', 'value', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['visibility', 'key', 'value', 'tags', 'createdAt', 'updatedAt']) &&
+        data.visibility is string && data.visibility == 'public' &&
+        data.key is string && data.key.size() >= 1 && data.key.size() <= 120 &&
+        data.value is string && data.value.size() >= 1 && data.value.size() <= 4000 &&
+        isValidTags(data) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // ---- /users/{userId} ----
     match /users/{userId} {
       allow get: if isOwner(userId) && isValidId(userId);
@@ -123,10 +167,23 @@ service cloud.firestore {
         incoming().updatedAt == request.time;
       allow update: if isVerifiedUser() && isOwner(userId) && isValidId(userId) &&
         isValidUserProfile(incoming(), userId) &&
-        incoming().ownerId == existing().ownerId &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt']);
+        (
+          (
+            incoming().ownerId == existing().ownerId &&
+            incoming().createdAt == existing().createdAt &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'updatedAt'])
+          ) ||
+          (
+            (
+              !('ownerId' in existing()) ||
+              !('createdAt' in existing()) ||
+              !(existing().createdAt is timestamp) ||
+              !existing().keys().hasOnly(['ownerId', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+            ) &&
+            incoming().createdAt == request.time
+          )
+        );
       allow delete: if false;
 
       // ---- /users/{userId}/songs/{songId} ----
@@ -193,6 +250,45 @@ service cloud.firestore {
           incoming().diff(existing()).affectedKeys().hasOnly(['songCount', 'memoryCount', 'updatedAt']);
         allow delete: if false;
       }
+    }
+
+    // ---- Shared Public Catalog (read-only for all visitors; write-only for verified app owner) ----
+    match /publicSongs/{songId} {
+      allow get: if isValidId(songId) && existing().visibility == 'public';
+      allow list: if resource.data.visibility == 'public';
+      allow create: if isAppOwner() && isValidId(songId) &&
+        isValidPublicSong(incoming(), songId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAppOwner() && isValidId(songId) &&
+        isValidPublicSong(incoming(), songId) &&
+        incoming().id == existing().id &&
+        incoming().visibility == existing().visibility &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title', 'originalName', 'url', 'size', 'mimeType', 'mediaType',
+          'uploadedAt', 'source', 'sourceUrl', 'favorite', 'duration',
+          'notes', 'order', 'updatedAt'
+        ]);
+      allow delete: if isAppOwner() && isValidId(songId);
+    }
+
+    match /publicMemory/{memoryId} {
+      allow get: if isValidId(memoryId) && existing().visibility == 'public';
+      allow list: if resource.data.visibility == 'public';
+      allow create: if isAppOwner() && isValidId(memoryId) &&
+        isValidPublicMemory(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isAppOwner() && isValidId(memoryId) &&
+        isValidPublicMemory(incoming()) &&
+        incoming().key == existing().key &&
+        incoming().visibility == existing().visibility &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['value', 'tags', 'updatedAt']);
+      allow delete: if isAppOwner() && isValidId(memoryId);
     }
   }
 }

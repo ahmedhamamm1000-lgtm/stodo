@@ -6,6 +6,7 @@ import {
   CloudUpload,
   Database,
   ExternalLink,
+  Globe2,
   Loader2,
   LogIn,
   LogOut,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useFirebase } from '../contexts/FirebaseContext';
 import { getQuotaUpgradeUrl, isQuotaExceededError } from '../lib/firebase';
+import { isAppOwnerUser } from '../lib/firestoreSync';
 
 interface CloudStoragePanelProps {
   localSongsCount: number;
@@ -52,12 +54,13 @@ export function CloudStoragePanel({
   } = useFirebase();
   const [checkingConn, setCheckingConn] = useState(false);
   const [quotaUrl, setQuotaUrl] = useState<string | null>(null);
+  const isOwner = isAppOwnerUser(user);
 
   const handleSignIn = async () => {
     setQuotaUrl(null);
     try {
       await signInWithGoogle();
-      onNotify('تم تسجيل الدخول بحساب Google وربط قاعدة البيانات السحابية');
+      onNotify('تم تسجيل الدخول بحساب Google');
     } catch (err) {
       if (isQuotaExceededError(err)) {
         setQuotaUrl(getQuotaUpgradeUrl());
@@ -71,7 +74,7 @@ export function CloudStoragePanel({
   const handleSignOut = async () => {
     try {
       await signOutUser();
-      onNotify('تم تسجيل الخروج من السحابة');
+      onNotify('تم تسجيل الخروج');
     } catch {
       onNotify('تعذر تسجيل الخروج حالياً', 'error');
     }
@@ -110,10 +113,10 @@ export function CloudStoragePanel({
             </div>
             <div>
               <h2 className="text-base sm:text-lg font-semibold text-[#F8FAFC]">
-                قاعدة البيانات السحابية — Firebase Firestore
+                المكتبة السحابية المشتركة — Firebase Firestore
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-[#94A3B8]">
-                مربوطة مباشرة بباقة مجانية مستقرة بدون استضافة خارجية أو ملفات PHP — تحفظ بيانات المكتبة والمفضلة والملاحظات والترتيب وذاكرة الذكاء الاصطناعي بحسابك في Google.
+                مربوطة بحساب المالك وتظهر تلقائياً لجميع الزوار والمستخدمين بدون الحاجة لتسجيل الدخول، مع حماية التعديل والحذف لحساب المالك فقط.
               </p>
             </div>
           </div>
@@ -161,17 +164,65 @@ export function CloudStoragePanel({
         </div>
       </section>
 
-      {/* Sign-In or Sync Controls */}
+      {/* Public Library Summary (visible to ALL visitors without sign-in) */}
+      <section className="rounded-xl border border-[#1E2633] bg-[#10151E] p-5 sm:p-6 space-y-4">
+        <div className="flex items-center gap-2 text-sm font-semibold text-[#F8FAFC]">
+          <Globe2 className="h-4 w-4 text-[#2DD4BF]" aria-hidden="true" />
+          <span>حالة المكتبة العامة لجميع الزوار (بدون تسجيل دخول)</span>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          <div className="rounded-lg border border-[#1E2633] bg-[#0A0E14] p-3.5">
+            <div className="text-[11px] text-[#94A3B8]">السجلات المحلية</div>
+            <div className="mt-1 text-xl font-bold text-[#F8FAFC]">{localSongsCount}</div>
+          </div>
+          <div className="rounded-lg border border-[#1E2633] bg-[#0A0E14] p-3.5">
+            <div className="text-[11px] text-[#94A3B8]">السجلات المنشورة للجميع</div>
+            <div className="mt-1 text-xl font-bold text-[#2DD4BF]">
+              {cloudSongsCount === null ? '—' : cloudSongsCount}
+            </div>
+          </div>
+          <div className="rounded-lg border border-[#1E2633] bg-[#0A0E14] p-3.5">
+            <div className="text-[11px] text-[#94A3B8]">ذاكرة الذكاء المنشورة</div>
+            <div className="mt-1 text-xl font-bold text-[#E2E8F0]">
+              {cloudMemoryCount === null ? '—' : cloudMemoryCount}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={() => void onPullFromCloud()}
+            disabled={loadingCloud}
+            className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg border border-[#273244] bg-[#0A0E14] px-5 text-xs sm:text-sm font-medium text-[#E2E8F0] transition-colors hover:border-[#2DD4BF]/60 hover:text-[#2DD4BF] disabled:opacity-60 cursor-pointer"
+          >
+            {loadingCloud ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <CloudDownload className="h-4 w-4" aria-hidden="true" />
+            )}
+            <span>تحديث القائمة من السحابة</span>
+          </button>
+          {lastSyncAt && (
+            <span className="text-xs text-[#94A3B8]">
+              آخر تحديث: {new Date(lastSyncAt).toLocaleTimeString('ar-EG')}
+            </span>
+          )}
+        </div>
+      </section>
+
+      {/* Owner-only Publishing Controls */}
       {!user ? (
         <section className="rounded-xl border border-[#1E2633] bg-[#10151E] p-6 sm:p-8 text-center">
           <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-[#14B8A6]/15 text-[#2DD4BF]">
             <ShieldCheck className="h-6 w-6" aria-hidden="true" />
           </div>
           <h3 className="mt-4 text-base font-semibold text-[#F8FAFC]">
-            سجّل الدخول بحساب Google لتفعيل المزامنة السحابية
+            إدارة ونشر المكتبة (للمالك فقط)
           </h3>
           <p className="mx-auto mt-1.5 max-w-md text-xs leading-relaxed text-[#94A3B8]">
-            بياناتك محمية بقواعد أمان صارمة بحيث لا يمكن لأي شخص غيرك قراءة أو تعديل مكتبتك أو ذاكرة الذكاء الاصطناعي الخاصة بك.
+            الزوار لا يحتاجون لتسجيل الدخول للاستماع وتصفح المكتبة العامة. سجّل الدخول بحساب المالك فقط لنشر أو تعديل أو مزامنة البيانات على Firebase Firestore للجميع.
           </p>
           {authError && (
             <p className="mx-auto mt-3 max-w-md rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
@@ -189,11 +240,11 @@ export function CloudStoragePanel({
             ) : (
               <LogIn className="h-4 w-4" aria-hidden="true" />
             )}
-            <span>تسجيل الدخول باستخدام Google</span>
+            <span>دخول المالك باستخدام Google</span>
           </button>
         </section>
       ) : (
-        <section className="rounded-xl border border-[#1E2633] bg-[#10151E] p-5 sm:p-6 space-y-5">
+        <section className="rounded-xl border border-[#1E2633] bg-[#10151E] p-5 sm:p-6 space-y-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-[#1E2633] pb-4">
             <div className="flex items-center gap-3 min-w-0">
               {user.photoURL ? (
@@ -211,6 +262,11 @@ export function CloudStoragePanel({
               <div className="min-w-0">
                 <div className="truncate text-sm font-semibold text-[#F8FAFC]">
                   {user.displayName || 'حساب Google'}
+                  {isOwner && (
+                    <span className="mr-2 rounded bg-[#14B8A6]/15 px-1.5 py-0.5 text-[10px] font-medium text-[#2DD4BF]">
+                      المالك
+                    </span>
+                  )}
                 </div>
                 <div dir="ltr" className="truncate text-right text-xs text-[#94A3B8]">
                   {user.email}
@@ -228,26 +284,7 @@ export function CloudStoragePanel({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <div className="rounded-lg border border-[#1E2633] bg-[#0A0E14] p-3.5">
-              <div className="text-[11px] text-[#94A3B8]">السجلات المحلية</div>
-              <div className="mt-1 text-xl font-bold text-[#F8FAFC]">{localSongsCount}</div>
-            </div>
-            <div className="rounded-lg border border-[#1E2633] bg-[#0A0E14] p-3.5">
-              <div className="text-[11px] text-[#94A3B8]">السجلات في السحابة</div>
-              <div className="mt-1 text-xl font-bold text-[#2DD4BF]">
-                {cloudSongsCount === null ? '—' : cloudSongsCount}
-              </div>
-            </div>
-            <div className="rounded-lg border border-[#1E2633] bg-[#0A0E14] p-3.5">
-              <div className="text-[11px] text-[#94A3B8]">ذاكرة الذكاء في السحابة</div>
-              <div className="mt-1 text-xl font-bold text-[#E2E8F0]">
-                {cloudMemoryCount === null ? '—' : cloudMemoryCount}
-              </div>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
+          {isOwner ? (
             <button
               type="button"
               onClick={() => void onSyncNow()}
@@ -259,33 +296,17 @@ export function CloudStoragePanel({
               ) : (
                 <CloudUpload className="h-4 w-4" aria-hidden="true" />
               )}
-              <span>مزامنة البيانات إلى السحابة الآن</span>
+              <span>نشر ومزامنة المكتبة لكل المستخدمين الآن</span>
             </button>
-
-            <button
-              type="button"
-              onClick={() => void onPullFromCloud()}
-              disabled={loadingCloud}
-              className="inline-flex min-h-[42px] items-center justify-center gap-2 rounded-lg border border-[#273244] bg-[#0A0E14] px-5 text-xs sm:text-sm font-medium text-[#E2E8F0] transition-colors hover:border-[#2DD4BF]/60 hover:text-[#2DD4BF] disabled:opacity-60 cursor-pointer"
-            >
-              {loadingCloud ? (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              ) : (
-                <CloudDownload className="h-4 w-4" aria-hidden="true" />
-              )}
-              <span>استعادة من السحابة</span>
-            </button>
-
-            {lastSyncAt && (
-              <span className="text-xs text-[#94A3B8]">
-                آخر مزامنة: {new Date(lastSyncAt).toLocaleTimeString('ar-EG')}
-              </span>
-            )}
-          </div>
+          ) : (
+            <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+              أنت مسجّل بحساب غير حساب المالك. يمكنك تصفح المكتبة العامة بحرية، لكن النشر والتعديل مخصص لحساب المالك فقط.
+            </p>
+          )}
 
           {quotaUrl && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
-              تم بلوغ الحصة اليومية المجانية لـ Firestore (تتجدد يومياً الساعة 12 صباحاً بتوقيت المحيط الهادئ).{' '}
+              تم بلوغ الحصة اليومية المجانية لـ Firestore.{' '}
               <a
                 href={quotaUrl}
                 target="_blank"
@@ -297,16 +318,17 @@ export function CloudStoragePanel({
               </a>
             </div>
           )}
-
-          <div className="rounded-lg border border-[#1E2633] bg-[#0A0E14] p-3.5 flex items-start gap-2.5 text-xs leading-relaxed text-[#94A3B8]">
-            <Cloud className="h-4 w-4 shrink-0 mt-0.5 text-[#2DD4BF]" aria-hidden="true" />
-            <p>
-              يتم حفظ بيانات الملفات (الأسماء، الروابط، المفضلة، الملاحظات، الترتيب) وذاكرة الذكاء الاصطناعي بشكل دائم داخل{' '}
-              <strong className="text-[#E2E8F0]">Firebase Firestore</strong> المجاني، بينما تُحفظ ملفات الوسائط الكبيرة (الصوت والفيديو) على خادم التطبيق لأن حد مستند Firestore الواحد هو 1 ميجابايت.
-            </p>
-          </div>
         </section>
       )}
+
+      {/* Honest Storage Explanation */}
+      <div className="rounded-lg border border-[#1E2633] bg-[#0A0E14] p-4 flex items-start gap-2.5 text-xs leading-relaxed text-[#94A3B8]">
+        <Cloud className="h-4 w-4 shrink-0 mt-0.5 text-[#2DD4BF]" aria-hidden="true" />
+        <p>
+          تُحفظ بيانات المكتبة (الأسماء، الروابط، المفضلة، الملاحظات، الترتيب) وذاكرة الذكاء الاصطناعي بشكل دائم في{' '}
+          <strong className="text-[#E2E8F0]">Firebase Firestore</strong> المجاني وتُعرض لكل الزوار بدون تسجيل دخول. أما ملفات الصوت والفيديو والصور الخام الكبيرة فتبقى على خادم التطبيق لأن حد المستند في Firestore هو 1 ميجابايت، ورفعها مباشرة على <strong className="text-[#E2E8F0]">Firebase Storage</strong> يتطلب ترقية المشروع إلى باقة Blaze (فوترة).
+        </p>
+      </div>
     </div>
   );
 }

@@ -51,10 +51,7 @@ export function FirebaseProvider({ children }: { children: ReactNode }) {
     setSigningIn(true);
     setAuthError(null);
     try {
-      const cred = await signInWithPopup(auth, googleProvider);
-      if (cred.user) {
-        await ensureUserProfileDoc(cred.user);
-      }
+      await signInWithPopup(auth, googleProvider);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'تعذر تسجيل الدخول عبر Google';
       setAuthError(message);

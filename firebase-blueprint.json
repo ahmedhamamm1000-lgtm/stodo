@@ -219,6 +219,130 @@
         }
       },
       "required": ["ownerId", "createdAt", "updatedAt"]
+    },
+    "PublicSong": {
+      "title": "PublicSong",
+      "description": "Owner-published shared media metadata readable by all visitors without signing in (no PII).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "visibility": {
+          "type": "string",
+          "enum": ["public"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "originalName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 260
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        },
+        "size": {
+          "type": "number"
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["audio", "video", "image", "document"]
+        },
+        "uploadedAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "source": {
+          "type": "string",
+          "enum": ["upload", "url"]
+        },
+        "sourceUrl": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "favorite": {
+          "type": "boolean"
+        },
+        "duration": {
+          "type": "number"
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "order": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "id",
+        "visibility",
+        "title",
+        "originalName",
+        "url",
+        "size",
+        "mimeType",
+        "mediaType",
+        "uploadedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicMemory": {
+      "title": "PublicMemory",
+      "description": "Owner-published non-PII AI memory note readable by all visitors.",
+      "type": "object",
+      "properties": {
+        "visibility": {
+          "type": "string",
+          "enum": ["public"]
+        },
+        "key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4000
+        },
+        "tags": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["visibility", "key", "value", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -236,7 +360,15 @@
     },
     "/users/{userId}/meta/{metaId}": {
       "schema": { "$ref": "WorkspaceMeta" },
-      "description": "Non-secret sync metadataowned by userId."
+      "description": "Non-secret sync metadata owned by userId."
+    },
+    "/publicSongs/{songId}": {
+      "schema": { "$ref": "PublicSong" },
+      "description": "Shared media catalog readable by all visitors without login; writable strictly by verified owner."
+    },
+    "/publicMemory/{memoryId}": {
+      "schema": { "$ref": "PublicMemory" },
+      "description": "Shared AI memory entries readable by all visitors without login; writable strictly by verified owner."
     }
   }
 }
